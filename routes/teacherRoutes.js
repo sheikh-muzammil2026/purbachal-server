@@ -1,8 +1,17 @@
 const express = require("express");
+const institutionConfig = require("../config/institutionConfig");
 const { ObjectId } = require("mongodb");
 const {
-  validateAttendanceLocation,
+  isWithinMadrasaGeofence,
+  isValidDateStr,
+  getDayOfWeekFromDateStr,
+  expandDateRange,
   getDhakaTime,
+  isMultiShiftCategory,
+  isWeeklyOffDay,
+  getDisabledShiftsForDate,
+  getActiveShiftIdsForDate,
+  getNonResidentialCheckInCutoff,
   evaluateCheckInStatus,
   evaluateCheckOutStatus,
   MADRASA_LOCATION,
@@ -15,11 +24,28 @@ const {
   evaluateTeacherShiftCheckOut,
   getActiveTeacherShift,
 } = require("../utils/attendanceConfig");
+const {
+  getOffDayForDate,
+  getOffDaysMapForMonth,
+  getOffDaysMapForYear,
+} = require("../utils/offDayHelpers");
+const {
+  hasCheckedInOnRecord,
+  isLeaveRecord,
+  resolveAdvanceLeaveDates,
+  findPreviousUnresolvedAbsences,
+  buildMonthlyTeacherSheets,
+} = require("../utils/teacherAttendanceService");
 
 function teacherRoutes(collections) {
   const router = express.Router();
-  const { teachersCollection, teacherAttendanceCollection, usersCollection } =
-    collections;
+  const {
+    teachersCollection,
+    teacherAttendanceCollection,
+    usersCollection,
+    offDaysCollection,
+    teacherLeavesCollection,
+  } = collections;
 
   function normalizeDesignation(rawDesignation = "") {
     const d = String(rawDesignation || "").trim();
@@ -37,7 +63,7 @@ function teacherRoutes(collections) {
     if (customId && !/^[a-f\d]{24}$/i.test(customId)) {
       return customId;
     }
-    return `AIM-T-${String(index + 1).padStart(3, "0")}`;
+    return `${institutionConfig.name.short}-T-${String(index + 1).padStart(3, "0")}`;
   }
 
   /**
@@ -81,23 +107,12 @@ function teacherRoutes(collections) {
       }
 
       const cleanEmail = String(email).trim();
-      const cleanTeacherId =
-        teacherId !== undefined ? String(teacherId).trim() : undefined;
+      const cleanTeacherId = teacherId !== undefined ? String(teacherId).trim() : undefined;
 
       if (cleanTeacherId) {
         const duplicate = await teachersCollection.findOne({
-          teacherId: {
-            $regex: new RegExp(
-              `^${cleanTeacherId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
-              "i",
-            ),
-          },
-          email: {
-            $not: new RegExp(
-              `^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
-              "i",
-            ),
-          },
+          teacherId: { $regex: new RegExp(`^${cleanTeacherId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
+          email: { $not: new RegExp(`^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
         });
         if (duplicate) {
           return res.status(400).json({
@@ -107,14 +122,7 @@ function teacherRoutes(collections) {
         }
       }
 
-      const filter = {
-        email: {
-          $regex: new RegExp(
-            `^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
-            "i",
-          ),
-        },
-      };
+      const filter = { email: { $regex: new RegExp(`^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") } };
       const setFields = {
         email: cleanEmail,
         fullName,
@@ -130,8 +138,8 @@ function teacherRoutes(collections) {
           bankAccount && typeof bankAccount === "object"
             ? bankAccount
             : bankAccount
-              ? { accountNumber: String(bankAccount) }
-              : {},
+            ? { accountNumber: String(bankAccount) }
+            : {},
         bio: bio || "",
         profileImage: profileImage || "",
         socialLinks: socialLinks || {},
@@ -172,20 +180,8 @@ function teacherRoutes(collections) {
       if (cleanTeacherId && teacherAttendanceCollection) {
         await teacherAttendanceCollection
           .updateMany(
-            {
-              teacherEmail: {
-                $regex: new RegExp(
-                  `^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
-                  "i",
-                ),
-              },
-            },
-            {
-              $set: {
-                teacherId: cleanTeacherId,
-                teacherDesignation: setFields.designation,
-              },
-            },
+            { teacherEmail: { $regex: new RegExp(`^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") } },
+            { $set: { teacherId: cleanTeacherId, teacherDesignation: setFields.designation } }
           )
           .catch(() => {});
       }
@@ -251,12 +247,7 @@ function teacherRoutes(collections) {
         teacherUsers = await usersCollection
           .find({
             $or: [
-              {
-                role: {
-                  $regex:
-                    /^(teacher|residential_teacher|hifz_teacher|admin|superadmin)$/i,
-                },
-              },
+              { role: { $regex: /^(teacher|residential_teacher|hifz_teacher|admin|superadmin)$/i } },
               { permissions: "teacher" },
             ],
           })
@@ -288,38 +279,22 @@ function teacherRoutes(collections) {
         const profile = emailKey ? profileMap.get(emailKey) : null;
 
         let education = "";
-        if (
-          typeof profile?.education === "string" &&
-          profile.education.trim()
-        ) {
+        if (typeof profile?.education === "string" && profile.education.trim()) {
           education = profile.education.trim();
-        } else if (
-          Array.isArray(profile?.academic) &&
-          profile.academic.length > 0
-        ) {
+        } else if (Array.isArray(profile?.academic) && profile.academic.length > 0) {
           education = profile.academic
             .map((a) => a.degree || a.title || a.name || "")
             .filter(Boolean)
             .join(", ");
         }
 
-        const name =
-          profile?.fullName?.trim() ||
-          profile?.name?.trim() ||
-          user.name?.trim() ||
-          "সম্মানিত শিক্ষক";
-        const designation =
-          profile?.designation?.trim() || user.designation?.trim() || "শিক্ষক";
-        const department =
-          profile?.department?.trim() || profile?.subject?.trim() || "";
-        const image =
-          profile?.profileImage || profile?.image || user.image || "";
+        const name = profile?.fullName?.trim() || profile?.name?.trim() || user.name?.trim() || "সম্মানিত শিক্ষক";
+        const designation = profile?.designation?.trim() || user.designation?.trim() || "শিক্ষক";
+        const department = profile?.department?.trim() || profile?.subject?.trim() || "";
+        const image = profile?.profileImage || profile?.image || user.image || "";
 
         faculty.push({
-          id:
-            user._id?.toString() ||
-            profile?._id?.toString() ||
-            `faculty-${index + 1}`,
+          id: user._id?.toString() || profile?._id?.toString() || `faculty-${index + 1}`,
           _id: profile?._id?.toString() || user._id?.toString(),
           name,
           fullName: name,
@@ -334,21 +309,9 @@ function teacherRoutes(collections) {
           socialLinks: profile?.socialLinks || {},
           bio: profile?.bio || "",
           academic: Array.isArray(profile?.academic) ? profile.academic : [],
-          experience: Array.isArray(profile?.experience)
-            ? profile.experience
-            : [],
-          order:
-            typeof profile?.order === "number"
-              ? profile.order
-              : typeof user?.order === "number"
-                ? user.order
-                : index + 1,
-          priority:
-            typeof profile?.priority === "number"
-              ? profile.priority
-              : typeof user?.priority === "number"
-                ? user.priority
-                : 99,
+          experience: Array.isArray(profile?.experience) ? profile.experience : [],
+          order: typeof profile?.order === "number" ? profile.order : typeof user?.order === "number" ? user.order : index + 1,
+          priority: typeof profile?.priority === "number" ? profile.priority : typeof user?.priority === "number" ? user.priority : 99,
         });
       });
 
@@ -357,28 +320,18 @@ function teacherRoutes(collections) {
         if (!emailKey || !addedEmails.has(emailKey)) {
           if (profile.fullName || profile.name) {
             let education = "";
-            if (
-              typeof profile.education === "string" &&
-              profile.education.trim()
-            ) {
+            if (typeof profile.education === "string" && profile.education.trim()) {
               education = profile.education.trim();
-            } else if (
-              Array.isArray(profile.academic) &&
-              profile.academic.length > 0
-            ) {
+            } else if (Array.isArray(profile.academic) && profile.academic.length > 0) {
               education = profile.academic
                 .map((a) => a.degree || a.title || a.name || "")
                 .filter(Boolean)
                 .join(", ");
             }
 
-            const name =
-              profile.fullName?.trim() ||
-              profile.name?.trim() ||
-              "সম্মানিত শিক্ষক";
+            const name = profile.fullName?.trim() || profile.name?.trim() || "সম্মানিত শিক্ষক";
             const designation = profile.designation?.trim() || "শিক্ষক";
-            const department =
-              profile.department?.trim() || profile.subject?.trim() || "";
+            const department = profile.department?.trim() || profile.subject?.trim() || "";
             const image = profile.profileImage || profile.image || "";
 
             faculty.push({
@@ -397,13 +350,9 @@ function teacherRoutes(collections) {
               socialLinks: profile.socialLinks || {},
               bio: profile.bio || "",
               academic: Array.isArray(profile.academic) ? profile.academic : [],
-              experience: Array.isArray(profile.experience)
-                ? profile.experience
-                : [],
-              order:
-                typeof profile.order === "number" ? profile.order : index + 1,
-              priority:
-                typeof profile.priority === "number" ? profile.priority : 99,
+              experience: Array.isArray(profile.experience) ? profile.experience : [],
+              order: typeof profile.order === "number" ? profile.order : index + 1,
+              priority: typeof profile.priority === "number" ? profile.priority : 99,
             });
           }
         }
@@ -426,7 +375,7 @@ function teacherRoutes(collections) {
         filteredFaculty = filteredFaculty.filter(
           (t) =>
             (t.department && t.department.toLowerCase() === deptFilter) ||
-            (t.subject && t.subject.toLowerCase() === deptFilter),
+            (t.subject && t.subject.toLowerCase() === deptFilter)
         );
       }
 
@@ -440,7 +389,7 @@ function teacherRoutes(collections) {
             t.department?.toLowerCase().includes(searchFilter) ||
             t.subject?.toLowerCase().includes(searchFilter) ||
             t.education?.toLowerCase().includes(searchFilter) ||
-            t.phone?.includes(searchFilter),
+            t.phone?.includes(searchFilter)
         );
       }
 
@@ -465,11 +414,7 @@ function teacherRoutes(collections) {
   // Helper: Merge teachersCollection and usersCollection (role: teacher) so no category is omitted
   async function getUnifiedTeachersCatalog() {
     const teachersProfileList = teachersCollection
-      ? await teachersCollection
-          .find({})
-          .sort({ order: 1, priority: 1, createdAt: 1 })
-          .toArray()
-          .catch(() => [])
+      ? await teachersCollection.find({}).sort({ order: 1, priority: 1, createdAt: 1 }).toArray().catch(() => [])
       : [];
 
     let teacherUsers = [];
@@ -521,11 +466,7 @@ function teacherRoutes(collections) {
         unifiedCatalog.push({
           _id: u._id,
           email: u.email || "",
-          fullName:
-            u.name ||
-            u.fullName ||
-            emailLower.split("@")[0] ||
-            "নাম পাওয়া যায়নি",
+          fullName: u.name || u.fullName || emailLower.split("@")[0] || "নাম পাওয়া যায়নি",
           designation: normDesignation,
           category: getTeacherCategory(normDesignation),
           phone: u.phone || "",
@@ -554,23 +495,13 @@ function teacherRoutes(collections) {
     let teacher = null;
     if (teachersCollection) {
       teacher = await teachersCollection.findOne({
-        email: {
-          $regex: new RegExp(
-            `^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
-            "i",
-          ),
-        },
+        email: { $regex: new RegExp(`^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
       });
     }
 
     if (!teacher && usersCollection) {
       const userDoc = await usersCollection.findOne({
-        email: {
-          $regex: new RegExp(
-            `^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
-            "i",
-          ),
-        },
+        email: { $regex: new RegExp(`^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
       });
       if (userDoc) {
         teacher = {
@@ -590,9 +521,7 @@ function teacherRoutes(collections) {
     const resolvedTeacherId =
       customId && !/^[a-f\d]{24}$/i.test(customId)
         ? customId
-        : `AIM-T-${String(teacher._id || "001")
-            .slice(-4)
-            .toUpperCase()}`;
+        : `${institutionConfig.name.short}-T-${String(teacher._id || "001").slice(-4).toUpperCase()}`;
 
     const normDesignation = normalizeDesignation(teacher.designation);
 
@@ -611,13 +540,737 @@ function teacherRoutes(collections) {
   }
 
   /**
+   * ============================================================================
+   * বাৎসরিক বন্ধের দিন / ছুটির ক্যালেন্ডার (Yearly Off-Day Configuration)
+   * Endpoints:
+   *   GET    /api/admin/attendance/off-days (and GET /api/attendance/off-days)
+   *   POST   /api/admin/attendance/off-days
+   *   PUT    /api/admin/attendance/off-days/:id
+   *   PATCH  /api/admin/attendance/off-days/:id
+   *   DELETE /api/admin/attendance/off-days/:id
+   *   DELETE /api/admin/attendance/off-days
+   * ============================================================================
+   */
+  const getOffDaysHandler = async (req, res) => {
+    try {
+      const dhakaNow = getDhakaTime();
+      const yearParam = req.query.year ? String(req.query.year).trim() : "";
+      const monthParam = req.query.month ? String(req.query.month).trim() : "";
+
+      const filter = {};
+      if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
+        const [y, m] = monthParam.split("-").map(Number);
+        const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+        const start = `${monthParam}-01`;
+        const end = `${monthParam}-${String(lastDay).padStart(2, "0")}`;
+        filter.startDate = { $lte: end };
+        filter.endDate = { $gte: start };
+      } else if (yearParam && /^\d{4}$/.test(yearParam)) {
+        filter.startDate = { $lte: `${yearParam}-12-31` };
+        filter.endDate = { $gte: `${yearParam}-01-01` };
+      } else if (req.query.all !== "true") {
+        const defaultYear = String(dhakaNow.year);
+        filter.startDate = { $lte: `${defaultYear}-12-31` };
+        filter.endDate = { $gte: `${defaultYear}-01-01` };
+      }
+
+      const docs = offDaysCollection
+        ? await offDaysCollection.find(filter).sort({ startDate: 1, createdAt: 1 }).toArray()
+        : [];
+
+      const offDays = docs.map((d) => ({
+        _id: d._id.toString(),
+        id: d._id.toString(),
+        title: d.title || "প্রতিষ্ঠানিক ছুটি",
+        reason: d.reason || "",
+        type: d.type || "holiday",
+        startDate: d.startDate,
+        endDate: d.endDate,
+        dates: Array.isArray(d.dates) ? d.dates : [],
+        totalDays: Array.isArray(d.dates) ? d.dates.length : 1,
+        year: d.year || Number((d.startDate || "").slice(0, 4)) || dhakaNow.year,
+        createdBy: d.createdBy || "admin",
+        createdAt: d.createdAt,
+        updatedAt: d.updatedAt,
+      }));
+
+      const dateMap = {};
+      for (const item of offDays) {
+        for (const dt of item.dates) {
+          dateMap[dt] = {
+            id: item.id,
+            title: item.title,
+            reason: item.reason,
+            type: item.type,
+            startDate: item.startDate,
+            endDate: item.endDate,
+          };
+        }
+      }
+
+      res.status(200).json({
+        success: true,
+        year: yearParam || String(dhakaNow.year),
+        count: offDays.length,
+        totalOffDates: Object.keys(dateMap).length,
+        offDays,
+        dateMap,
+      });
+    } catch (error) {
+      console.error("GET /api/admin/attendance/off-days error:", error);
+      res.status(500).json({
+        success: false,
+        message: "বন্ধের দিনের তালিকা লোড করতে সমস্যা হয়েছে।",
+        error: error.message,
+      });
+    }
+  };
+
+  router.get("/api/admin/attendance/off-days", getOffDaysHandler);
+  router.get("/api/attendance/off-days", getOffDaysHandler);
+
+  router.post("/api/admin/attendance/off-days", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const title = String(body.title || body.reason || "").trim();
+      const reason = String(body.reason || body.description || "").trim();
+      const type = String(body.type || "holiday").trim();
+      const rawStart = String(body.startDate || body.date || "").trim();
+      const rawEnd = String(body.endDate || rawStart).trim();
+
+      if (!title) {
+        return res.status(400).json({
+          success: false,
+          message: "বন্ধের দিন / ছুটির শিরোনাম (Title) প্রদান করা আবশ্যক।",
+        });
+      }
+
+      if (!isValidDateStr(rawStart) || !isValidDateStr(rawEnd)) {
+        return res.status(400).json({
+          success: false,
+          message: "সঠিক তারিখ (YYYY-MM-DD) প্রদান করুন।",
+        });
+      }
+
+      if (rawEnd < rawStart) {
+        return res.status(400).json({
+          success: false,
+          message: "শেষ তারিখ শুরুর তারিখের আগে হতে পারবে না।",
+        });
+      }
+
+      const dates = expandDateRange(rawStart, rawEnd);
+      if (dates.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: "কার্যকর তারিখের সীমা নির্ধারণ করা যায়নি।",
+        });
+      }
+
+      const now = new Date();
+      const doc = {
+        title,
+        reason,
+        type,
+        startDate: rawStart,
+        endDate: rawEnd,
+        dates,
+        year: Number(rawStart.slice(0, 4)),
+        createdBy: body.createdBy || req.headers["x-user-email"] || "admin",
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const result = await offDaysCollection.insertOne(doc);
+      doc._id = result.insertedId.toString();
+      doc.id = doc._id;
+      doc.totalDays = dates.length;
+
+      res.status(201).json({
+        success: true,
+        message: "বন্ধের দিন সফলভাবে সংরক্ষণ করা হয়েছে।",
+        offDay: doc,
+      });
+    } catch (error) {
+      console.error("POST /api/admin/attendance/off-days error:", error);
+      res.status(500).json({
+        success: false,
+        message: "বন্ধের দিন সংরক্ষণ করতে সমস্যা হয়েছে।",
+        error: error.message,
+      });
+    }
+  });
+
+  const updateOffDayHandler = async (req, res) => {
+    try {
+      const id = req.params.id || req.body?.id || req.body?._id;
+      if (!id || !ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "সঠিক অফ-ডে আইডি প্রদান করুন।",
+        });
+      }
+
+      const existing = await offDaysCollection.findOne({ _id: new ObjectId(id) });
+      if (!existing) {
+        return res.status(404).json({
+          success: false,
+          message: "বন্ধের দিনের রেকর্ড পাওয়া যায়নি।",
+        });
+      }
+
+      const body = req.body || {};
+      const title =
+        body.title !== undefined ? String(body.title).trim() : existing.title;
+      const reason =
+        body.reason !== undefined ? String(body.reason).trim() : existing.reason;
+      const type =
+        body.type !== undefined ? String(body.type).trim() : existing.type;
+      const startDate =
+        body.startDate || body.date
+          ? String(body.startDate || body.date).trim()
+          : existing.startDate;
+      const endDate = body.endDate
+        ? String(body.endDate).trim()
+        : body.date && !body.startDate
+          ? String(body.date).trim()
+          : existing.endDate;
+
+      if (!title) {
+        return res.status(400).json({
+          success: false,
+          message: "বন্ধের দিনের শিরোনাম খালি রাখা যাবে না।",
+        });
+      }
+
+      if (!isValidDateStr(startDate) || !isValidDateStr(endDate) || endDate < startDate) {
+        return res.status(400).json({
+          success: false,
+          message: "সঠিক শুরুর ও শেষের তারিখ প্রদান করুন।",
+        });
+      }
+
+      const dates = expandDateRange(startDate, endDate);
+      const updatedFields = {
+        title,
+        reason,
+        type,
+        startDate,
+        endDate,
+        dates,
+        year: Number(startDate.slice(0, 4)),
+        updatedAt: new Date(),
+      };
+
+      await offDaysCollection.updateOne(
+        { _id: new ObjectId(id) },
+        { $set: updatedFields },
+      );
+
+      res.status(200).json({
+        success: true,
+        message: "বন্ধের দিনের তথ্য সফলভাবে আপডেট করা হয়েছে।",
+        offDay: {
+          _id: id,
+          id,
+          ...updatedFields,
+          totalDays: dates.length,
+        },
+      });
+    } catch (error) {
+      console.error("UPDATE /api/admin/attendance/off-days error:", error);
+      res.status(500).json({
+        success: false,
+        message: "বন্ধের দিনের তথ্য আপডেট করতে সমস্যা হয়েছে।",
+        error: error.message,
+      });
+    }
+  };
+
+  router.put("/api/admin/attendance/off-days/:id", updateOffDayHandler);
+  router.patch("/api/admin/attendance/off-days/:id", updateOffDayHandler);
+
+  const deleteOffDayHandler = async (req, res) => {
+    try {
+      const id = req.params.id || req.query.id || req.body?.id;
+      if (!id || !ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "সঠিক অফ-ডে আইডি প্রদান করুন।",
+        });
+      }
+
+      const result = await offDaysCollection.deleteOne({ _id: new ObjectId(id) });
+      if (result.deletedCount === 0) {
+        return res.status(404).json({
+          success: false,
+          message: "বন্ধের দিনের রেকর্ড পাওয়া যায়নি।",
+        });
+      }
+
+      res.status(200).json({
+        success: true,
+        message: "বন্ধের দিন সফলভাবে মুছে ফেলা হয়েছে।",
+        deletedId: id,
+      });
+    } catch (error) {
+      console.error("DELETE /api/admin/attendance/off-days error:", error);
+      res.status(500).json({
+        success: false,
+        message: "বন্ধের দিন মুছতে সমস্যা হয়েছে।",
+        error: error.message,
+      });
+    }
+  };
+
+  router.delete("/api/admin/attendance/off-days/:id", deleteOffDayHandler);
+  router.delete("/api/admin/attendance/off-days", deleteOffDayHandler);
+
+  /**
+   * ============================================================================
+   * অগ্রিম ছুটি (Advance Leave) ও পূর্ববর্তী অনুপস্থিতি সমাধান (Absence Resolution)
+   * Endpoints:
+   *   POST   /api/attendance/leave/advance
+   *   GET    /api/attendance/leave
+   *   DELETE /api/attendance/leave/:id
+   *   POST   /api/attendance/resolve-absence
+   * ============================================================================
+   */
+  router.post("/api/attendance/leave/advance", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const user = await getAuthTeacher(req, body);
+      if (!user) {
+        return res.status(401).json({
+          success: false,
+          message: "অনুমতি নেই। অনুগ্রহ করে লগইন করুন।",
+        });
+      }
+
+      const applicationNo = String(body.applicationNo || "").trim();
+      const approvedDays = parseInt(body.approvedDays, 10);
+      const startDate = String(body.startDate || body.date || "").trim();
+      const endDate = body.endDate ? String(body.endDate).trim() : "";
+      const remarks = String(body.remarks || body.reason || "").trim();
+
+      if (!applicationNo) {
+        return res.status(400).json({
+          success: false,
+          message: "ছুটির আবেদন নম্বর (Application No.) প্রদান করা বাধ্যতামূলক।",
+        });
+      }
+
+      if (!Number.isFinite(approvedDays) || approvedDays <= 0 || approvedDays > 90) {
+        return res.status(400).json({
+          success: false,
+          message: "অনুমোদিত ছুটির দিন সংখ্যা সঠিক (১ থেকে ৯০) হতে হবে।",
+        });
+      }
+
+      if (!isValidDateStr(startDate)) {
+        return res.status(400).json({
+          success: false,
+          message: "সঠিক শুরুর তারিখ (YYYY-MM-DD) নির্বাচন করুন।",
+        });
+      }
+
+      if (endDate && (!isValidDateStr(endDate) || endDate < startDate)) {
+        return res.status(400).json({
+          success: false,
+          message: "শেষের তারিখ সঠিক নয় বা শুরুর তারিখের আগে।",
+        });
+      }
+
+      const category = getTeacherCategory(user.designation);
+      const leaveDates = await resolveAdvanceLeaveDates({
+        startDate,
+        endDate: endDate || null,
+        approvedDays,
+        category,
+        offDaysCollection,
+      });
+
+      if (leaveDates.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message:
+            "নির্বাচিত তারিখসমূহ ইতিমধ্যে বন্ধের দিন / সাপ্তাহিক ছুটি হিসেবে নির্ধারিত। অনুগ্রহ করে কার্যকর তারিখ নির্বাচন করুন।",
+        });
+      }
+
+      // If both endDate and approvedDays are given, keep up to approvedDays working dates
+      const finalDates =
+        endDate && leaveDates.length > approvedDays
+          ? leaveDates.slice(0, approvedDays)
+          : leaveDates;
+
+      const now = new Date();
+      const leaveDoc = {
+        teacherEmail: user.email,
+        teacherName: user.name,
+        teacherId: user.id,
+        teacherDesignation: user.designation,
+        category,
+        leaveType: "advance",
+        applicationNo,
+        approvedDays: finalDates.length,
+        requestedApprovedDays: approvedDays,
+        unapprovedDays: 0,
+        startDate: finalDates[0],
+        endDate: finalDates[finalDates.length - 1],
+        dates: finalDates,
+        unapprovedDates: [],
+        resolvedDates: finalDates,
+        remarks,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const insertResult = await teacherLeavesCollection.insertOne(leaveDoc);
+      const leaveIdStr = insertResult.insertedId.toString();
+      leaveDoc._id = leaveIdStr;
+      leaveDoc.id = leaveIdStr;
+
+      // Mark each target date as LEAVE in teacherAttendanceCollection (without overwriting existing check-ins)
+      for (const dt of finalDates) {
+        const existingRec = await teacherAttendanceCollection.findOne({
+          teacherEmail: user.email,
+          date: dt,
+        });
+        if (existingRec && hasCheckedInOnRecord(existingRec)) {
+          continue;
+        }
+        await teacherAttendanceCollection.updateOne(
+          { teacherEmail: user.email, date: dt },
+          {
+            $set: {
+              teacherEmail: user.email,
+              teacherName: user.name,
+              teacherId: user.id,
+              teacherDesignation: user.designation,
+              category,
+              date: dt,
+              status: "LEAVE",
+              isLeave: true,
+              leaveType: "advance",
+              leaveApplicationNo: applicationNo,
+              leaveId: leaveIdStr,
+              leaveRemarks: remarks || null,
+              isAbsentResolved: false,
+              unapprovedAbsent: false,
+              updatedAt: now,
+            },
+            $setOnInsert: {
+              checkInTime: null,
+              checkInStatus: null,
+              checkOutTime: null,
+              checkOutStatus: null,
+              createdAt: now,
+            },
+          },
+          { upsert: true },
+        );
+      }
+
+      res.status(201).json({
+        success: true,
+        message: `অগ্রিম ছুটি (আবেদন নং: ${applicationNo}) সফলভাবে সংরক্ষিত হয়েছে (${finalDates.length} দিন)।`,
+        leave: leaveDoc,
+      });
+    } catch (error) {
+      console.error("POST /api/attendance/leave/advance error:", error);
+      res.status(500).json({
+        success: false,
+        message: "অগ্রিম ছুটি সংরক্ষণ করতে সমস্যা হয়েছে।",
+        error: error.message,
+      });
+    }
+  });
+
+  router.get("/api/attendance/leave", async (req, res) => {
+    try {
+      const isAll = req.query.all === "true";
+      const monthParam = req.query.month ? String(req.query.month).trim() : "";
+
+      const filter = {};
+      if (!isAll) {
+        const user = await getAuthTeacher(req);
+        if (!user) {
+          return res.status(401).json({
+            success: false,
+            message: "অনুমতি নেই।",
+          });
+        }
+        filter.teacherEmail = user.email;
+      }
+
+      if (monthParam && /^\d{4}-\d{2}$/.test(monthParam)) {
+        filter.resolvedDates = { $regex: `^${monthParam}` };
+      }
+
+      const leaves = teacherLeavesCollection
+        ? await teacherLeavesCollection
+            .find(filter)
+            .sort({ createdAt: -1 })
+            .limit(100)
+            .toArray()
+        : [];
+
+      res.status(200).json({
+        success: true,
+        count: leaves.length,
+        leaves: leaves.map((l) => ({ ...l, _id: l._id.toString(), id: l._id.toString() })),
+      });
+    } catch (error) {
+      console.error("GET /api/attendance/leave error:", error);
+      res.status(500).json({
+        success: false,
+        message: "ছুটির তালিকা লোড করতে সমস্যা হয়েছে।",
+        error: error.message,
+      });
+    }
+  });
+
+  router.delete("/api/attendance/leave/:id", async (req, res) => {
+    try {
+      const id = req.params.id;
+      if (!id || !ObjectId.isValid(id)) {
+        return res.status(400).json({
+          success: false,
+          message: "সঠিক ছুটির আইডি প্রদান করুন।",
+        });
+      }
+
+      const existing = await teacherLeavesCollection.findOne({ _id: new ObjectId(id) });
+      if (!existing) {
+        return res.status(404).json({
+          success: false,
+          message: "ছুটির রেকর্ড পাওয়া যায়নি।",
+        });
+      }
+
+      await teacherLeavesCollection.deleteOne({ _id: new ObjectId(id) });
+
+      // Remove auto-generated LEAVE marker docs that have no check-in
+      await teacherAttendanceCollection.deleteMany({
+        leaveId: id,
+        checkInTime: null,
+        isLeave: true,
+      });
+
+      res.status(200).json({
+        success: true,
+        message: "ছুটির রেকর্ড মুছে ফেলা হয়েছে।",
+        deletedId: id,
+      });
+    } catch (error) {
+      console.error("DELETE /api/attendance/leave error:", error);
+      res.status(500).json({
+        success: false,
+        message: "ছুটির রেকর্ড মুছতে সমস্যা হয়েছে।",
+        error: error.message,
+      });
+    }
+  });
+
+  /**
+   * পূর্ববর্তী কার্যদিবসের অনুপস্থিতি সমাধান (Previous-Day Absence Resolution)
+   * Endpoint: POST /api/attendance/resolve-absence
+   */
+  router.post("/api/attendance/resolve-absence", async (req, res) => {
+    try {
+      const body = req.body || {};
+      const user = await getAuthTeacher(req, body);
+      if (!user) {
+        return res.status(401).json({
+          success: false,
+          message: "অনুমতি নেই। অনুগ্রহ করে লগইন করুন।",
+        });
+      }
+
+      const applicationNo = String(body.applicationNo || "").trim();
+      const approvedDays = parseInt(body.approvedDays ?? "0", 10);
+      const unapprovedDays = parseInt(body.unapprovedDays ?? "0", 10);
+      const remarks = String(body.remarks || body.reason || "").trim();
+
+      if (!applicationNo) {
+        return res.status(400).json({
+          success: false,
+          message: "ছুটির আবেদন নম্বর (Application No.) প্রদান করা বাধ্যতামূলক।",
+        });
+      }
+
+      if (
+        !Number.isFinite(approvedDays) ||
+        approvedDays < 0 ||
+        !Number.isFinite(unapprovedDays) ||
+        unapprovedDays < 0
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "অনুমোদিত ও অননুমোদিত দিন সংখ্যা ঋণাত্মক হতে পারবে না।",
+        });
+      }
+
+      const category = getTeacherCategory(user.designation);
+      const { dateStr: todayStr } = getDhakaTime();
+
+      const absenceStatus = await findPreviousUnresolvedAbsences({
+        teacherEmail: user.email,
+        teacherCreatedAt: user.teacherDoc?.createdAt,
+        category,
+        todayStr,
+        teacherAttendanceCollection,
+        teacherLeavesCollection,
+        offDaysCollection,
+      });
+
+      if (!absenceStatus.required || absenceStatus.missingDates.length === 0) {
+        return res.status(200).json({
+          success: true,
+          unlocked: true,
+          message: "কোনো অমীমাংসিত অনুপস্থিতি নেই। আজকের হাজিরা উন্মুক্ত আছে।",
+          resolvedDates: [],
+          leaveDates: [],
+          absentDates: [],
+        });
+      }
+
+      const missingDates = absenceStatus.missingDates;
+      if (approvedDays + unapprovedDays !== missingDates.length) {
+        return res.status(400).json({
+          success: false,
+          message: `অনুমোদিত দিন (${approvedDays}) + অননুমোদিত দিন (${unapprovedDays}) এর যোগফল অবশ্যই অনুপস্থিত মোট দিন (${missingDates.length})-এর সমান হতে হবে।`,
+          missingDates,
+          missingCount: missingDates.length,
+        });
+      }
+
+      const leaveDates = missingDates.slice(0, approvedDays);
+      const absentDates = missingDates.slice(approvedDays);
+
+      const now = new Date();
+      const resolutionDoc = {
+        teacherEmail: user.email,
+        teacherName: user.name,
+        teacherId: user.id,
+        teacherDesignation: user.designation,
+        category,
+        leaveType: "absence_resolution",
+        applicationNo,
+        approvedDays,
+        unapprovedDays,
+        startDate: missingDates[0],
+        endDate: missingDates[missingDates.length - 1],
+        dates: leaveDates,
+        unapprovedDates: absentDates,
+        resolvedDates: missingDates,
+        remarks,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const insertRes = await teacherLeavesCollection.insertOne(resolutionDoc);
+      const resolutionIdStr = insertRes.insertedId.toString();
+
+      // Mark approved days as LEAVE
+      for (const dt of leaveDates) {
+        await teacherAttendanceCollection.updateOne(
+          { teacherEmail: user.email, date: dt },
+          {
+            $set: {
+              teacherEmail: user.email,
+              teacherName: user.name,
+              teacherId: user.id,
+              teacherDesignation: user.designation,
+              category,
+              date: dt,
+              status: "LEAVE",
+              isLeave: true,
+              leaveType: "absence_resolution",
+              leaveApplicationNo: applicationNo,
+              leaveId: resolutionIdStr,
+              absenceResolutionId: resolutionIdStr,
+              isAbsentResolved: true,
+              unapprovedAbsent: false,
+              leaveRemarks: remarks || null,
+              updatedAt: now,
+            },
+            $setOnInsert: {
+              checkInTime: null,
+              checkInStatus: null,
+              checkOutTime: null,
+              checkOutStatus: null,
+              createdAt: now,
+            },
+          },
+          { upsert: true },
+        );
+      }
+
+      // Mark unapproved days as resolved ABSENT
+      for (const dt of absentDates) {
+        await teacherAttendanceCollection.updateOne(
+          { teacherEmail: user.email, date: dt },
+          {
+            $set: {
+              teacherEmail: user.email,
+              teacherName: user.name,
+              teacherId: user.id,
+              teacherDesignation: user.designation,
+              category,
+              date: dt,
+              status: "ABSENT",
+              isLeave: false,
+              leaveType: "absence_resolution",
+              leaveApplicationNo: applicationNo,
+              absenceResolutionId: resolutionIdStr,
+              isAbsentResolved: true,
+              unapprovedAbsent: true,
+              leaveRemarks: remarks || null,
+              updatedAt: now,
+            },
+            $setOnInsert: {
+              checkInTime: null,
+              checkInStatus: null,
+              checkOutTime: null,
+              checkOutStatus: null,
+              createdAt: now,
+            },
+          },
+          { upsert: true },
+        );
+      }
+
+      res.status(200).json({
+        success: true,
+        unlocked: true,
+        message:
+          "পূর্ববর্তী অনুপস্থিতির তথ্য সফলভাবে জমা দেওয়া হয়েছে। এখন আজকের হাজিরা প্রদান করতে পারবেন।",
+        resolutionId: resolutionIdStr,
+        applicationNo,
+        resolvedDates: missingDates,
+        leaveDates,
+        absentDates,
+      });
+    } catch (error) {
+      console.error("POST /api/attendance/resolve-absence error:", error);
+      res.status(500).json({
+        success: false,
+        message: "অনুপস্থিতির তথ্য সংরক্ষণে সমস্যা হয়েছে।",
+        error: error.message,
+      });
+    }
+  });
+
+  /**
    * শিক্ষকের উপস্থিতি হাজিরা (Check-In)
    * Endpoint: POST /api/attendance/check-in
    */
   router.post("/api/attendance/check-in", async (req, res) => {
     try {
       const body = req.body || {};
-      const { lat, lng, accuracy } = body;
+      const { lat, lng, mockInPremises } = body;
 
       const user = await getAuthTeacher(req, body);
       if (!user) {
@@ -627,28 +1280,71 @@ function teacherRoutes(collections) {
         });
       }
 
-      const locCheck = validateAttendanceLocation({ lat, lng, accuracy });
-      if (!locCheck.ok) {
-        return res.status(locCheck.status).json(locCheck.payload);
+      const category = getTeacherCategory(user.designation);
+      const isMultiShift = isMultiShiftCategory(category);
+      const now = new Date();
+      const dhakaNow = getDhakaTime(now);
+      const { dateStr, isFriday, isSaturday } = dhakaNow;
+
+      const shiftId = body.shiftId || (isMultiShift ? getActiveTeacherShift(category, now) : null);
+      const shiftRules = getTeacherShiftRules(category);
+      const currentShiftRule = (shiftRules && shiftId) ? shiftRules[shiftId] : null;
+
+      // Friday 2-Term Rule for Residential & Hifz Teachers: block Term 2 (shift2)
+      const disabledShifts = getDisabledShiftsForDate(category, dateStr);
+      if (isMultiShift && shiftId && disabledShifts.includes(shiftId)) {
+        return res.status(400).json({
+          success: false,
+          disabledShift: true,
+          shiftId,
+          message:
+            "শুক্রবারে আবাসিক ও হিফজ শিক্ষকদের ২য় শিফট (দুপুর/ক্লাস) বন্ধ থাকে। শুধুমাত্র ১ম (সকাল) ও ৩য় (সন্ধ্যা/রাত) শিফটে হাজিরা দেওয়া যাবে।",
+        });
       }
 
-      const {
-        lat: effectiveLat,
-        lng: effectiveLng,
-        accuracy: effectiveAccuracy,
-        geofenceResult,
-      } = locCheck;
+      // Server-Enforced Previous-Day Absence Check (Blocks check-in until resolved)
+      const absenceCheck = await findPreviousUnresolvedAbsences({
+        teacherEmail: user.email,
+        teacherCreatedAt: user.teacherDoc?.createdAt,
+        category,
+        todayStr: dateStr,
+        teacherAttendanceCollection,
+        teacherLeavesCollection,
+        offDaysCollection,
+      });
 
-      const category = getTeacherCategory(user.designation);
-      const isMultiShift = category === "residential" || category === "hifz";
-      const shiftId =
-        body.shiftId || (isMultiShift ? getActiveTeacherShift(category) : null);
-      const shiftRules = getTeacherShiftRules(category);
-      const currentShiftRule =
-        shiftRules && shiftId ? shiftRules[shiftId] : null;
+      if (absenceCheck.required && absenceCheck.missingDates.length > 0) {
+        return res.status(403).json({
+          success: false,
+          requiresAbsenceResolution: true,
+          missingDates: absenceCheck.missingDates,
+          missingCount: absenceCheck.missingCount,
+          message:
+            "পূর্ববর্তী কার্যদিবসে অনুপস্থিতির কারণ / ছুটির আবেদন নম্বর জমা না দেওয়া পর্যন্ত আজকের হাজিরা দেওয়া যাবে না।",
+        });
+      }
 
-      const { dateStr } = getDhakaTime();
-      const now = new Date();
+      if (lat === undefined || lng === undefined) {
+        return res.status(400).json({
+          success: false,
+          message: "ডিভাইসের অবস্থান (Latitude ও Longitude) প্রয়োজন।",
+        });
+      }
+
+      const effectiveLat = Number(lat);
+      const effectiveLng = Number(lng);
+
+      if (!mockInPremises) {
+        const geofenceResult = isWithinMadrasaGeofence(effectiveLat, effectiveLng);
+        if (!geofenceResult.isInside) {
+          return res.status(403).json({
+            success: false,
+            message: "You must be inside the madrasa premises to submit attendance.",
+            distance: geofenceResult.distance,
+            threshold: geofenceResult.threshold,
+          });
+        }
+      }
 
       let checkInStatus = "On Time";
       if (isMultiShift && shiftId) {
@@ -666,7 +1362,10 @@ function teacherRoutes(collections) {
           success: false,
           requiresComment: true,
           status: "Late",
-          message: "দেরিতে উপস্থিতির কারণ উল্লেখ করা বাধ্যতামূলক।",
+          isSaturday,
+          message: isSaturday && !isMultiShift
+            ? "শনিবার সকাল ৯:০০ টার পর উপস্থিতির কারণে দেরির কারণ উল্লেখ করা বাধ্যতামূলক।"
+            : "দেরিতে উপস্থিতির কারণ উল্লেখ করা বাধ্যতামূলক।",
         });
       }
 
@@ -676,7 +1375,7 @@ function teacherRoutes(collections) {
       });
 
       if (!isMultiShift) {
-        // Case A: Regular Teacher (Single-shift, completely unchanged flow)
+        // Case A: Non-Residential Teacher (Single-shift)
         if (existing && existing.checkInTime) {
           return res.status(400).json({
             success: false,
@@ -689,15 +1388,17 @@ function teacherRoutes(collections) {
           teacherEmail: user.email,
           teacherName: user.name || user.email.split("@")[0],
           teacherId: user.id,
+          teacherDesignation: user.designation,
+          category,
           date: dateStr,
+          status: checkInStatus === "Late" ? "LATE" : "PRESENT",
+          isLeave: false,
           checkInTime: now.toISOString(),
           checkInStatus: checkInStatus, // 'On Time' | 'Late'
           checkInComment: checkInComment || null,
           checkInLocation: {
             lat: effectiveLat,
             lng: effectiveLng,
-            accuracy: effectiveAccuracy,
-            distance: geofenceResult.distance,
           },
           checkOutTime: null,
           checkOutStatus: null,
@@ -711,18 +1412,21 @@ function teacherRoutes(collections) {
             { _id: existing._id },
             {
               $set: {
+                teacherDesignation: user.designation,
+                category,
+                status: attendanceDoc.status,
+                isLeave: false,
                 checkInTime: attendanceDoc.checkInTime,
                 checkInStatus: attendanceDoc.checkInStatus,
                 checkInComment: attendanceDoc.checkInComment,
                 checkInLocation: attendanceDoc.checkInLocation,
                 updatedAt: now,
               },
-            },
+            }
           );
           attendanceDoc._id = existing._id;
         } else {
-          const result =
-            await teacherAttendanceCollection.insertOne(attendanceDoc);
+          const result = await teacherAttendanceCollection.insertOne(attendanceDoc);
           attendanceDoc._id = result.insertedId;
         }
 
@@ -733,6 +1437,7 @@ function teacherRoutes(collections) {
               ? "সফলভাবে সময়মতো প্রবেশ হাজিরা নিশ্চিত হয়েছে! (On Time)"
               : "দেরিতে প্রবেশ হাজিরা নিশ্চিত হয়েছে! (Late)",
           checkInStatus,
+          isSaturday,
           attendance: attendanceDoc,
         });
       } else {
@@ -754,8 +1459,6 @@ function teacherRoutes(collections) {
           checkInLocation: {
             lat: effectiveLat,
             lng: effectiveLng,
-            accuracy: effectiveAccuracy,
-            distance: geofenceResult.distance,
           },
           checkOutTime: null,
           checkOutStatus: null,
@@ -768,26 +1471,26 @@ function teacherRoutes(collections) {
         if (existing) {
           const updateFields = {
             [`shifts.${shiftId}`]: shiftRecord,
+            teacherDesignation: user.designation,
+            category,
+            isLeave: false,
+            status:
+              existing.checkInStatus === "Late" || checkInStatus === "Late"
+                ? "LATE"
+                : "PRESENT",
             updatedAt: now,
           };
           if (!existing.checkInTime) {
             updateFields.checkInTime = now.toISOString();
             updateFields.checkInStatus = checkInStatus;
             updateFields.checkInComment = checkInComment || null;
-            updateFields.checkInLocation = {
-              lat: effectiveLat,
-              lng: effectiveLng,
-              accuracy: effectiveAccuracy,
-              distance: geofenceResult.distance,
-            };
+            updateFields.checkInLocation = { lat: effectiveLat, lng: effectiveLng };
           }
           await teacherAttendanceCollection.updateOne(
             { _id: existing._id },
-            { $set: updateFields },
+            { $set: updateFields }
           );
-          updatedDoc = await teacherAttendanceCollection.findOne({
-            _id: existing._id,
-          });
+          updatedDoc = await teacherAttendanceCollection.findOne({ _id: existing._id });
         } else {
           const docToInsert = {
             teacherEmail: user.email,
@@ -796,15 +1499,12 @@ function teacherRoutes(collections) {
             teacherDesignation: user.designation,
             category,
             date: dateStr,
+            status: checkInStatus === "Late" ? "LATE" : "PRESENT",
+            isLeave: false,
             checkInTime: now.toISOString(),
             checkInStatus: checkInStatus,
             checkInComment: checkInComment || null,
-            checkInLocation: {
-              lat: effectiveLat,
-              lng: effectiveLng,
-              accuracy: effectiveAccuracy,
-              distance: geofenceResult.distance,
-            },
+            checkInLocation: { lat: effectiveLat, lng: effectiveLng },
             checkOutTime: null,
             checkOutStatus: null,
             checkOutLocation: null,
@@ -814,8 +1514,7 @@ function teacherRoutes(collections) {
             createdAt: now,
             updatedAt: now,
           };
-          const result =
-            await teacherAttendanceCollection.insertOne(docToInsert);
+          const result = await teacherAttendanceCollection.insertOne(docToInsert);
           docToInsert._id = result.insertedId;
           updatedDoc = docToInsert;
         }
@@ -828,6 +1527,7 @@ function teacherRoutes(collections) {
               : `${currentShiftRule?.name || shiftId}: দেরিতে প্রবেশ হাজিরা নিশ্চিত হয়েছে! (Late)`,
           checkInStatus,
           shiftId,
+          isFriday,
           attendance: updatedDoc,
         });
       }
@@ -835,7 +1535,7 @@ function teacherRoutes(collections) {
       console.error("Teacher Check-in error:", error);
       res.status(500).json({
         success: false,
-        message: "এ্যাটেন্ডেন্স সাবমিট করতে সমস্যা হয়েছে।",
+        message: "হাজিরা সাবমিট করতে সমস্যা হয়েছে।",
         error: error.message,
       });
     }
@@ -848,7 +1548,7 @@ function teacherRoutes(collections) {
   router.post("/api/attendance/check-out", async (req, res) => {
     try {
       const body = req.body || {};
-      const { lat, lng, accuracy } = body;
+      const { lat, lng, mockInPremises } = body;
 
       const user = await getAuthTeacher(req, body);
       if (!user) {
@@ -858,28 +1558,47 @@ function teacherRoutes(collections) {
         });
       }
 
-      const locCheck = validateAttendanceLocation({ lat, lng, accuracy });
-      if (!locCheck.ok) {
-        return res.status(locCheck.status).json(locCheck.payload);
+      const category = getTeacherCategory(user.designation);
+      const isMultiShift = isMultiShiftCategory(category);
+      const now = new Date();
+      const { dateStr } = getDhakaTime(now);
+      const shiftId = body.shiftId || (isMultiShift ? getActiveTeacherShift(category, now) : null);
+      const shiftRules = getTeacherShiftRules(category);
+      const currentShiftRule = (shiftRules && shiftId) ? shiftRules[shiftId] : null;
+
+      // Friday 2-Term Rule: block Term 2 check-out on Friday
+      const disabledShifts = getDisabledShiftsForDate(category, dateStr);
+      if (isMultiShift && shiftId && disabledShifts.includes(shiftId)) {
+        return res.status(400).json({
+          success: false,
+          disabledShift: true,
+          shiftId,
+          message:
+            "শুক্রবারে আবাসিক ও হিফজ শিক্ষকদের ২য় শিফট বন্ধ থাকে।",
+        });
       }
 
-      const {
-        lat: effectiveLat,
-        lng: effectiveLng,
-        accuracy: effectiveAccuracy,
-        geofenceResult,
-      } = locCheck;
+      if (lat === undefined || lng === undefined) {
+        return res.status(400).json({
+          success: false,
+          message: "ডিভাইসের অবস্থান (Latitude ও Longitude) প্রয়োজন।",
+        });
+      }
 
-      const category = getTeacherCategory(user.designation);
-      const isMultiShift = category === "residential" || category === "hifz";
-      const shiftId =
-        body.shiftId || (isMultiShift ? getActiveTeacherShift(category) : null);
-      const shiftRules = getTeacherShiftRules(category);
-      const currentShiftRule =
-        shiftRules && shiftId ? shiftRules[shiftId] : null;
+      const effectiveLat = Number(lat);
+      const effectiveLng = Number(lng);
 
-      const { dateStr } = getDhakaTime();
-      const now = new Date();
+      if (!mockInPremises) {
+        const geofenceResult = isWithinMadrasaGeofence(effectiveLat, effectiveLng);
+        if (!geofenceResult.isInside) {
+          return res.status(403).json({
+            success: false,
+            message: "You must be inside the madrasa premises to submit attendance.",
+            distance: geofenceResult.distance,
+            threshold: geofenceResult.threshold,
+          });
+        }
+      }
 
       let checkOutStatus = "On Time";
       if (isMultiShift && shiftId) {
@@ -889,11 +1608,7 @@ function teacherRoutes(collections) {
         checkOutStatus = evaluateCheckOutStatus(now);
       }
 
-      const checkOutComment = (
-        body.checkOutComment ||
-        body.comment ||
-        ""
-      ).trim();
+      const checkOutComment = (body.checkOutComment || body.comment || "").trim();
 
       // Enforce early check-out reason comment
       if (checkOutStatus === "Early" && !checkOutComment) {
@@ -901,8 +1616,7 @@ function teacherRoutes(collections) {
           success: false,
           requiresComment: true,
           status: "Early",
-          message:
-            "নির্ধারিত সময়ের পূর্বে প্রস্থানের কারণ উল্লেখ করা বাধ্যতামূলক।",
+          message: "নির্ধারিত সময়ের পূর্বে প্রস্থানের কারণ উল্লেখ করা বাধ্যতামূলক।",
         });
       }
 
@@ -912,7 +1626,7 @@ function teacherRoutes(collections) {
       });
 
       if (!isMultiShift) {
-        // Case A: Regular Teacher (Single-shift, completely unchanged flow)
+        // Case A: Regular Teacher (Single-shift)
         if (!existing || !existing.checkInTime) {
           return res.status(400).json({
             success: false,
@@ -924,8 +1638,7 @@ function teacherRoutes(collections) {
         if (existing.checkOutTime) {
           return res.status(400).json({
             success: false,
-            message:
-              "আপনি আজকের প্রস্থান হাজিরা (Check-Out) ইতিমধ্যে সম্পন্ন করেছেন।",
+            message: "আপনি আজকের প্রস্থান হাজিরা (Check-Out) ইতিমধ্যে সম্পন্ন করেছেন।",
             attendance: existing,
           });
         }
@@ -933,8 +1646,6 @@ function teacherRoutes(collections) {
         const checkOutLocation = {
           lat: effectiveLat,
           lng: effectiveLng,
-          accuracy: effectiveAccuracy,
-          distance: geofenceResult.distance,
         };
 
         await teacherAttendanceCollection.updateOne(
@@ -947,7 +1658,7 @@ function teacherRoutes(collections) {
               checkOutLocation: checkOutLocation,
               updatedAt: now,
             },
-          },
+          }
         );
 
         const updatedDoc = {
@@ -988,8 +1699,6 @@ function teacherRoutes(collections) {
         const checkOutLocation = {
           lat: effectiveLat,
           lng: effectiveLng,
-          accuracy: effectiveAccuracy,
-          distance: geofenceResult.distance,
         };
 
         const updateFields = {
@@ -1006,19 +1715,17 @@ function teacherRoutes(collections) {
 
         await teacherAttendanceCollection.updateOne(
           { _id: existing._id },
-          { $set: updateFields },
+          { $set: updateFields }
         );
 
-        const updatedDoc = await teacherAttendanceCollection.findOne({
-          _id: existing._id,
-        });
+        const updatedDoc = await teacherAttendanceCollection.findOne({ _id: existing._id });
 
         return res.status(200).json({
           success: true,
           message:
             checkOutStatus === "On Time"
               ? `${currentShiftRule?.name || shiftId}: সময়মতো প্রস্থান হাজিরা নিশ্চিত হয়েছে!`
-              : `${currentShiftRule?.name || shiftId}: সময়ের পূর্বে প্রস্থান নিশ্চিত হয়েছে!`,
+              : `${currentShiftRule?.name || shiftId}: সময়ের পূর্বে প্রস্থান নিশ্চিত হয়েছে! (Early Departure)`,
           checkOutStatus,
           shiftId,
           attendance: updatedDoc,
@@ -1048,19 +1755,73 @@ function teacherRoutes(collections) {
         });
       }
 
-      const { dateStr } = getDhakaTime();
-      const attendanceRecord = await teacherAttendanceCollection.findOne({
-        teacherEmail: user.email,
-        date: dateStr,
-      });
+      const now = new Date();
+      const dhakaNow = getDhakaTime(now);
+      const { dateStr, dayOfWeek, isFriday, isSaturday } = dhakaNow;
 
       const category = getTeacherCategory(user.designation);
       const shiftRules = getTeacherShiftRules(category);
-      const activeShiftId = getActiveTeacherShift(category);
+      const activeShiftId = getActiveTeacherShift(category, now);
+      const disabledShifts = getDisabledShiftsForDate(category, dateStr);
+      const activeShiftIds = getActiveShiftIdsForDate(category, dateStr);
+      const effectiveCheckInCutoff = getNonResidentialCheckInCutoff(dateStr);
+
+      const [attendanceRecord, instOffDay, absenceResolution, recentLeaves] =
+        await Promise.all([
+          teacherAttendanceCollection.findOne({
+            teacherEmail: user.email,
+            date: dateStr,
+          }),
+          getOffDayForDate(offDaysCollection, dateStr),
+          findPreviousUnresolvedAbsences({
+            teacherEmail: user.email,
+            teacherCreatedAt: user.teacherDoc?.createdAt,
+            category,
+            todayStr: dateStr,
+            teacherAttendanceCollection,
+            teacherLeavesCollection,
+            offDaysCollection,
+          }),
+          teacherLeavesCollection
+            ? teacherLeavesCollection
+                .find({ teacherEmail: user.email })
+                .sort({ createdAt: -1 })
+                .limit(10)
+                .toArray()
+                .catch(() => [])
+            : Promise.resolve([]),
+        ]);
+
+      const weeklyOff = isWeeklyOffDay(category, dateStr);
+      const isOffDay = Boolean(instOffDay || weeklyOff);
+      const offDayInfo = instOffDay
+        ? { ...instOffDay, isWeeklyOff: false }
+        : weeklyOff
+          ? {
+              title: "সাপ্তাহিক ছুটি (শুক্রবার)",
+              reason: "অনাবাসিক শিক্ষকদের জন্য শুক্রবার সাপ্তাহিক ছুটি",
+              type: "weekly_off",
+              isWeeklyOff: true,
+            }
+          : null;
 
       res.status(200).json({
         success: true,
         today: dateStr,
+        dayOfWeek,
+        isFriday,
+        isSaturday,
+        isOffDay,
+        offDayInfo,
+        disabledShifts,
+        activeShiftIds,
+        effectiveCheckInCutoff,
+        absenceResolution,
+        recentLeaves: recentLeaves.map((l) => ({
+          ...l,
+          _id: l._id.toString(),
+          id: l._id.toString(),
+        })),
         user: {
           id: user.id,
           teacherId: user.teacherId,
@@ -1135,13 +1896,22 @@ function teacherRoutes(collections) {
       const statusFilter = req.query.status || "all";
 
       const { dateStr: todayStr } = getDhakaTime();
-      const targetDate = dateParam || todayStr;
+      const targetDate = dateParam && isValidDateStr(dateParam) ? dateParam : todayStr;
+      const dayOfWeek = getDayOfWeekFromDateStr(targetDate);
+      const isFriday = dayOfWeek === 5;
+      const isSaturday = dayOfWeek === 6;
 
-      const unifiedCatalog = await getUnifiedTeachersCatalog();
-
-      const attendanceLogs = await teacherAttendanceCollection
-        .find({ date: targetDate })
-        .toArray();
+      const [unifiedCatalog, attendanceLogs, instOffDay, dayLeaveDocs] = await Promise.all([
+        getUnifiedTeachersCatalog(),
+        teacherAttendanceCollection.find({ date: targetDate }).toArray(),
+        getOffDayForDate(offDaysCollection, targetDate),
+        teacherLeavesCollection
+          ? teacherLeavesCollection
+              .find({ dates: targetDate })
+              .toArray()
+              .catch(() => [])
+          : Promise.resolve([]),
+      ]);
 
       const attendanceByEmail = new Map();
       attendanceLogs.forEach((log) => {
@@ -1150,40 +1920,64 @@ function teacherRoutes(collections) {
         }
       });
 
+      const leaveByEmail = new Map();
+      dayLeaveDocs.forEach((lv) => {
+        if (lv.teacherEmail) {
+          leaveByEmail.set(lv.teacherEmail.trim().toLowerCase(), lv);
+        }
+      });
+
       const unifiedList = [];
       const processedEmails = new Set();
 
-      for (let i = 0; i < unifiedCatalog.length; i++) {
-        const teacher = unifiedCatalog[i];
+      const buildDailyRow = (teacher, attendance, idx) => {
         const emailLower = (teacher.email || "").trim().toLowerCase();
-        if (emailLower) processedEmails.add(emailLower);
-
-        const attendance = emailLower
-          ? attendanceByEmail.get(emailLower)
-          : null;
         const normDesignation = normalizeDesignation(
-          teacher.designation || attendance?.teacherDesignation || "শিক্ষক",
+          teacher.designation || attendance?.teacherDesignation || "শিক্ষক"
         );
         const category =
           attendance?.category || getTeacherCategory(normDesignation);
+        const isMultiShift = isMultiShiftCategory(category);
+        const disabledShifts = getDisabledShiftsForDate(category, targetDate);
 
         const shiftValues = attendance?.shifts
           ? Object.values(attendance.shifts).filter((s) => !!s?.checkInTime)
           : [];
-        const hasAnyShiftCheckedIn = shiftValues.length > 0;
-        const hasCheckedIn = !!attendance?.checkInTime || hasAnyShiftCheckedIn;
+        const hasCheckedIn = hasCheckedInOnRecord(attendance);
+        const leaveDoc = emailLower ? leaveByEmail.get(emailLower) : null;
+        const isOnLeave =
+          !hasCheckedIn && (isLeaveRecord(attendance) || Boolean(leaveDoc));
+        const weeklyOff = isWeeklyOffDay(category, targetDate);
+        const isTeacherOffDay = Boolean(instOffDay || weeklyOff);
+        const teacherOffDayTitle = instOffDay
+          ? instOffDay.title
+          : weeklyOff
+            ? "সাপ্তাহিক ছুটি (শুক্রবার)"
+            : null;
 
         let effectiveCheckInStatus = "Absent";
+        let attendanceStatus = "ABSENT";
+
         if (hasCheckedIn) {
           if (shiftValues.length > 0) {
             effectiveCheckInStatus = shiftValues.some(
-              (s) => s.checkInStatus === "Late",
+              (s) => s.checkInStatus === "Late"
             )
               ? "Late"
               : "On Time";
           } else {
             effectiveCheckInStatus = attendance?.checkInStatus || "On Time";
           }
+          attendanceStatus = effectiveCheckInStatus === "Late" ? "LATE" : "PRESENT";
+        } else if (isTeacherOffDay) {
+          effectiveCheckInStatus = "Off Day";
+          attendanceStatus = "OFF_DAY";
+        } else if (isOnLeave) {
+          effectiveCheckInStatus = "Leave";
+          attendanceStatus = "LEAVE";
+        } else {
+          effectiveCheckInStatus = "Absent";
+          attendanceStatus = "ABSENT";
         }
 
         let effectiveCheckOutStatus = attendance?.checkOutStatus || null;
@@ -1191,43 +1985,58 @@ function teacherRoutes(collections) {
           const checkedOutShifts = shiftValues.filter((s) => !!s?.checkOutTime);
           if (checkedOutShifts.length > 0) {
             effectiveCheckOutStatus = checkedOutShifts.some(
-              (s) => s.checkOutStatus === "Early",
+              (s) => s.checkOutStatus === "Early"
             )
               ? "Early"
               : "On Time";
           }
         }
 
-        unifiedList.push({
-          mongoId: teacher._id ? teacher._id.toString() : `teacher-${i + 1}`,
-          teacherId: teacher.teacherId || formatFallbackTeacherId(i, teacher),
+        const leaveApplicationNo =
+          attendance?.leaveApplicationNo || leaveDoc?.applicationNo || "";
+
+        return {
+          mongoId: teacher._id ? teacher._id.toString() : `teacher-${idx + 1}`,
+          teacherId: teacher.teacherId || formatFallbackTeacherId(idx, teacher),
           rawTeacherId: teacher.rawTeacherId || "",
-          teacherName: teacher.fullName || teacher.name || "নাম পাওয়া যায়নি",
-          teacherEmail: teacher.email || "",
+          teacherName:
+            teacher.fullName || teacher.name || teacher.teacherName || "নাম পাওয়া যায়নি",
+          teacherEmail: teacher.email || teacher.teacherEmail || "",
           designation: normDesignation,
           phone: teacher.phone || teacher.mobile || "",
           profileImage: teacher.profileImage || teacher.image || "",
           date: targetDate,
           hasCheckedIn,
-          checkInTime:
-            attendance?.checkInTime || shiftValues[0]?.checkInTime || null,
+          isLeave: isOnLeave,
+          isOffDay: isTeacherOffDay,
+          offDayTitle: teacherOffDayTitle,
+          attendanceStatus, // 'PRESENT' | 'LATE' | 'LEAVE' | 'OFF_DAY' | 'ABSENT'
+          leaveApplicationNo,
+          leaveRemarks: attendance?.leaveRemarks || leaveDoc?.remarks || null,
+          checkInTime: attendance?.checkInTime || shiftValues[0]?.checkInTime || null,
           checkInStatus: effectiveCheckInStatus,
-          checkInLocation:
-            attendance?.checkInLocation ||
-            shiftValues[0]?.checkInLocation ||
-            null,
+          checkInLocation: attendance?.checkInLocation || shiftValues[0]?.checkInLocation || null,
           checkInComment: attendance?.checkInComment || null,
-          hasCheckedOut:
-            !!attendance?.checkOutTime ||
-            shiftValues.some((s) => !!s?.checkOutTime),
+          hasCheckedOut: !!attendance?.checkOutTime || shiftValues.some((s) => !!s?.checkOutTime),
           checkOutTime: attendance?.checkOutTime || null,
           checkOutStatus: effectiveCheckOutStatus,
           checkOutLocation: attendance?.checkOutLocation || null,
           checkOutComment: attendance?.checkOutComment || null,
           attendanceId: attendance?._id?.toString() || null,
           category,
+          teacherType: isMultiShift ? "residential" : "non-residential",
+          disabledShifts,
+          expectedShiftsCount: isMultiShift ? 3 - disabledShifts.length : 1,
           shifts: attendance?.shifts || null,
-        });
+        };
+      };
+
+      for (let i = 0; i < unifiedCatalog.length; i++) {
+        const teacher = unifiedCatalog[i];
+        const emailLower = (teacher.email || "").trim().toLowerCase();
+        if (emailLower) processedEmails.add(emailLower);
+        const attendance = emailLower ? attendanceByEmail.get(emailLower) : null;
+        unifiedList.push(buildDailyRow(teacher, attendance, i));
       }
 
       for (const attendance of attendanceLogs) {
@@ -1235,74 +2044,36 @@ function teacherRoutes(collections) {
         if (!processedEmails.has(emailLower)) {
           processedEmails.add(emailLower);
           const idx = unifiedList.length;
-          const normDesignation = normalizeDesignation(
-            attendance.teacherDesignation || "শিক্ষক",
-          );
-          const category =
-            attendance.category || getTeacherCategory(normDesignation);
-
-          const shiftValues = attendance?.shifts
-            ? Object.values(attendance.shifts).filter((s) => !!s?.checkInTime)
-            : [];
-          const hasCheckedIn =
-            !!attendance.checkInTime || shiftValues.length > 0;
-
-          let effectiveCheckInStatus = attendance.checkInStatus || "On Time";
-          if (shiftValues.length > 0) {
-            effectiveCheckInStatus = shiftValues.some(
-              (s) => s.checkInStatus === "Late",
+          unifiedList.push(
+            buildDailyRow(
+              {
+                _id: attendance._id,
+                teacherId: formatFallbackTeacherId(idx, attendance),
+                rawTeacherId:
+                  attendance.teacherId && !/^[a-f\d]{24}$/i.test(attendance.teacherId)
+                    ? attendance.teacherId
+                    : "",
+                fullName: attendance.teacherName || attendance.teacherEmail,
+                email: attendance.teacherEmail,
+                designation: attendance.teacherDesignation || "শিক্ষক",
+              },
+              attendance,
+              idx
             )
-              ? "Late"
-              : "On Time";
-          }
-
-          unifiedList.push({
-            mongoId: attendance._id.toString(),
-            teacherId: formatFallbackTeacherId(idx, attendance),
-            rawTeacherId:
-              attendance.teacherId &&
-              !/^[a-f\d]{24}$/i.test(attendance.teacherId)
-                ? attendance.teacherId
-                : "",
-            teacherName: attendance.teacherName || attendance.teacherEmail,
-            teacherEmail: attendance.teacherEmail,
-            designation: normDesignation,
-            phone: "",
-            profileImage: "",
-            date: targetDate,
-            hasCheckedIn,
-            checkInTime:
-              attendance.checkInTime || shiftValues[0]?.checkInTime || null,
-            checkInStatus: effectiveCheckInStatus,
-            checkInLocation:
-              attendance.checkInLocation ||
-              shiftValues[0]?.checkInLocation ||
-              null,
-            checkInComment: attendance.checkInComment || null,
-            hasCheckedOut:
-              !!attendance.checkOutTime ||
-              shiftValues.some((s) => !!s?.checkOutTime),
-            checkOutTime: attendance.checkOutTime || null,
-            checkOutStatus: attendance.checkOutStatus || null,
-            checkOutLocation: attendance.checkOutLocation || null,
-            checkOutComment: attendance.checkOutComment || null,
-            attendanceId: attendance._id.toString(),
-            category,
-            shifts: attendance.shifts || null,
-          });
+          );
         }
       }
 
       const totalTeachersCount = unifiedList.length;
-      const presentCount = unifiedList.filter(
-        (item) => item.hasCheckedIn,
-      ).length;
-      const absentCount = Math.max(0, totalTeachersCount - presentCount);
+      const presentCount = unifiedList.filter((item) => item.hasCheckedIn).length;
+      const leaveCount = unifiedList.filter((item) => item.attendanceStatus === "LEAVE").length;
+      const offDayCount = unifiedList.filter((item) => item.attendanceStatus === "OFF_DAY").length;
+      const absentCount = unifiedList.filter((item) => item.attendanceStatus === "ABSENT").length;
       const onTimeCount = unifiedList.filter(
-        (item) => item.hasCheckedIn && item.checkInStatus === "On Time",
+        (item) => item.attendanceStatus === "PRESENT"
       ).length;
       const lateCount = unifiedList.filter(
-        (item) => item.hasCheckedIn && item.checkInStatus === "Late",
+        (item) => item.attendanceStatus === "LATE"
       ).length;
 
       let filteredList = unifiedList;
@@ -1312,34 +2083,41 @@ function teacherRoutes(collections) {
             (item.teacherId || "").toLowerCase().includes(search) ||
             (item.teacherName || "").toLowerCase().includes(search) ||
             (item.teacherEmail || "").toLowerCase().includes(search) ||
-            (item.designation || "").toLowerCase().includes(search),
+            (item.designation || "").toLowerCase().includes(search)
         );
       }
 
       if (statusFilter === "present") {
         filteredList = filteredList.filter((item) => item.hasCheckedIn);
       } else if (statusFilter === "absent") {
-        filteredList = filteredList.filter((item) => !item.hasCheckedIn);
+        filteredList = filteredList.filter((item) => item.attendanceStatus === "ABSENT");
       } else if (statusFilter === "onTime") {
-        filteredList = filteredList.filter(
-          (item) => item.hasCheckedIn && item.checkInStatus === "On Time",
-        );
+        filteredList = filteredList.filter((item) => item.attendanceStatus === "PRESENT");
       } else if (statusFilter === "late") {
-        filteredList = filteredList.filter(
-          (item) => item.hasCheckedIn && item.checkInStatus === "Late",
-        );
+        filteredList = filteredList.filter((item) => item.attendanceStatus === "LATE");
+      } else if (statusFilter === "leave") {
+        filteredList = filteredList.filter((item) => item.attendanceStatus === "LEAVE");
+      } else if (statusFilter === "offDay") {
+        filteredList = filteredList.filter((item) => item.attendanceStatus === "OFF_DAY");
       }
 
       res.status(200).json({
         success: true,
         date: targetDate,
+        dayOfWeek,
+        isFriday,
+        isSaturday,
         isToday: targetDate === todayStr,
+        isOffDay: Boolean(instOffDay),
+        offDayInfo: instOffDay || null,
         metrics: {
           totalTeachers: totalTeachersCount,
           presentToday: presentCount,
           absentToday: absentCount,
           onTimeToday: onTimeCount,
           lateToday: lateCount,
+          leaveToday: leaveCount,
+          offDayToday: offDayCount,
         },
         attendanceList: filteredList,
       });
@@ -1347,58 +2125,63 @@ function teacherRoutes(collections) {
       console.error("Admin teachers attendance error:", error);
       res.status(500).json({
         success: false,
-        message: "শিক্ষক এ্যাটেন্ডেন্স তথ্য লোড করতে সমস্যা হয়েছে।",
+        message: "শিক্ষক হাজিরা তথ্য লোড করতে সমস্যা হয়েছে।",
         error: error.message,
       });
     }
   });
 
   /**
-   * এডমিন: শিক্ষক মাসিক হাজিরা রিপোর্ট
-   * Endpoint: GET /api/admin/teachers-attendance/monthly
+   * এডমিন: শিক্ষক মাসিক হাজিরা রিপোর্ট ও একক মাসিক শিট (Days 1-31)
+   * Endpoints:
+   *   GET /api/admin/teachers-attendance/monthly
+   *   GET /api/admin/teachers-attendance/monthly-sheet
    */
-  router.get("/api/admin/teachers-attendance/monthly", async (req, res) => {
+  const monthlyTeachersAttendanceHandler = async (req, res) => {
     try {
-      const { dateStr } = getDhakaTime();
-      const currentMonth = dateStr.slice(0, 7);
-      const month = req.query.month || currentMonth;
+      const { dateStr: todayStr } = getDhakaTime();
+      const currentMonth = todayStr.slice(0, 7);
+      const rawMonth = String(req.query.month || currentMonth).trim();
+      const month = /^\d{4}-\d{2}$/.test(rawMonth) ? rawMonth : currentMonth;
+      const typeFilter = String(req.query.type || "all").trim().toLowerCase();
 
-      const unifiedCatalog = await getUnifiedTeachersCatalog();
+      const [unifiedCatalog, attendanceLogs, leaveRecords, offDaysMap] = await Promise.all([
+        getUnifiedTeachersCatalog(),
+        teacherAttendanceCollection
+          .find({ date: { $regex: `^${month}` } })
+          .sort({ date: 1 })
+          .toArray(),
+        teacherLeavesCollection
+          ? teacherLeavesCollection
+              .find({
+                $or: [
+                  { dates: { $regex: `^${month}` } },
+                  { unapprovedDates: { $regex: `^${month}` } },
+                  { resolvedDates: { $regex: `^${month}` } },
+                ],
+              })
+              .toArray()
+              .catch(() => [])
+          : Promise.resolve([]),
+        getOffDaysMapForMonth(offDaysCollection, month),
+      ]);
 
-      const attendanceLogs = await teacherAttendanceCollection
-        .find({ date: { $regex: `^${month}` } })
-        .sort({ date: 1 })
-        .toArray();
-
-      const distinctDates = Array.from(
-        new Set(attendanceLogs.map((l) => l.date)),
-      ).sort();
-      const totalWorkingDays =
-        distinctDates.length > 0 ? distinctDates.length : 1;
-
-      const logsByEmail = new Map();
+      // Append any teacher present in logs for this month who wasn't in unifiedCatalog
+      const catalogEmails = new Set(
+        unifiedCatalog.map((t) => (t.email || "").trim().toLowerCase()).filter(Boolean)
+      );
+      const logsByEmailSample = new Map();
       attendanceLogs.forEach((log) => {
         if (!log.teacherEmail) return;
-        const emailLower = log.teacherEmail.trim().toLowerCase();
-        if (!logsByEmail.has(emailLower)) {
-          logsByEmail.set(emailLower, []);
-        }
-        logsByEmail.get(emailLower).push(log);
+        logsByEmailSample.set(log.teacherEmail.trim().toLowerCase(), log);
       });
 
-      // Also append any teacher who has logs in this month but wasn't in unifiedCatalog
-      const catalogEmails = new Set(
-        unifiedCatalog
-          .map((t) => (t.email || "").trim().toLowerCase())
-          .filter(Boolean),
-      );
-      for (const [emailLower, logs] of logsByEmail.entries()) {
-        if (!catalogEmails.has(emailLower) && logs.length > 0) {
+      for (const [emailLower, sample] of logsByEmailSample.entries()) {
+        if (!catalogEmails.has(emailLower)) {
           catalogEmails.add(emailLower);
-          const sample = logs[logs.length - 1];
           const idx = unifiedCatalog.length;
           const normDesignation = normalizeDesignation(
-            sample.teacherDesignation || "শিক্ষক",
+            sample.teacherDesignation || "শিক্ষক"
           );
           unifiedCatalog.push({
             _id: sample._id,
@@ -1416,150 +2199,57 @@ function teacherRoutes(collections) {
         }
       }
 
-      const teacherSummaries = [];
+      const report = buildMonthlyTeacherSheets({
+        monthStr: month,
+        typeFilter,
+        unifiedCatalog,
+        attendanceLogs,
+        leaveRecords,
+        offDaysMap,
+        todayStr,
+      });
 
-      for (let i = 0; i < unifiedCatalog.length; i++) {
-        const teacher = unifiedCatalog[i];
-        const emailLower = (teacher.email || "").trim().toLowerCase();
-        const logs = logsByEmail.get(emailLower) || [];
+      const distinctDates = Array.from(new Set(attendanceLogs.map((l) => l.date))).sort();
+      const offDaysList = Array.from(offDaysMap.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([date, info]) => ({ date, ...info }));
 
-        const presentLogs = logs.filter((l) => {
-          if (l.checkInTime) return true;
-          if (l.shifts) {
-            return Object.values(l.shifts).some((s) => !!s?.checkInTime);
-          }
-          return false;
-        });
-        const presentDays = presentLogs.length;
-
-        const onTimeDays = presentLogs.filter((l) => {
-          if (l.shifts) {
-            const shiftValues = Object.values(l.shifts).filter(
-              (s) => !!s?.checkInTime,
-            );
-            if (shiftValues.length > 0) {
-              return shiftValues.every((s) => s.checkInStatus === "On Time");
-            }
-          }
-          return l.checkInStatus === "On Time";
-        }).length;
-
-        const lateDays = presentLogs.filter((l) => {
-          if (l.shifts) {
-            const shiftValues = Object.values(l.shifts).filter(
-              (s) => !!s?.checkInTime,
-            );
-            if (shiftValues.some((s) => s.checkInStatus === "Late")) {
-              return true;
-            }
-          }
-          return l.checkInStatus === "Late";
-        }).length;
-
-        const earlyExitDays = presentLogs.filter((l) => {
-          if (l.shifts) {
-            const shiftValues = Object.values(l.shifts).filter(
-              (s) => !!s?.checkOutTime,
-            );
-            if (shiftValues.some((s) => s.checkOutStatus === "Early")) {
-              return true;
-            }
-          }
-          return l.checkOutStatus === "Early";
-        }).length;
-
-        const absentDays = Math.max(0, totalWorkingDays - presentDays);
-        const attendanceRate =
-          totalWorkingDays > 0
-            ? Math.round((presentDays / totalWorkingDays) * 100)
-            : 0;
-
-        const lateComments = [];
-        const earlyComments = [];
-
-        logs.forEach((l) => {
-          const hasShifts = l.shifts && Object.keys(l.shifts).length > 0;
-          let addedShiftLate = false;
-          let addedShiftEarly = false;
-
-          if (hasShifts) {
-            const orderedKeys = ["shift1", "shift2", "shift3"];
-            const extraKeys = Object.keys(l.shifts).filter(
-              (k) => !orderedKeys.includes(k),
-            );
-            const allShiftKeys = [...orderedKeys, ...extraKeys];
-
-            allShiftKeys.forEach((sKey) => {
-              const s = l.shifts[sKey];
-              if (!s) return;
-              const shiftLabel = s.name || s.shiftId || sKey;
-              if (s.checkInComment) {
-                lateComments.push({
-                  date: l.date,
-                  shift: shiftLabel,
-                  comment: `${shiftLabel}: ${s.checkInComment}`,
-                });
-                addedShiftLate = true;
-              }
-              if (s.checkOutComment) {
-                earlyComments.push({
-                  date: l.date,
-                  shift: shiftLabel,
-                  comment: `${shiftLabel}: ${s.checkOutComment}`,
-                });
-                addedShiftEarly = true;
-              }
-            });
-          }
-
-          if (!addedShiftLate && l.checkInComment) {
-            lateComments.push({ date: l.date, comment: l.checkInComment });
-          }
-          if (!addedShiftEarly && l.checkOutComment) {
-            earlyComments.push({ date: l.date, comment: l.checkOutComment });
-          }
-        });
-
-        const normDesignation = normalizeDesignation(teacher.designation);
-
-        teacherSummaries.push({
-          mongoId: teacher._id ? teacher._id.toString() : `teacher-${i + 1}`,
-          teacherId: teacher.teacherId || formatFallbackTeacherId(i, teacher),
-          rawTeacherId: teacher.rawTeacherId || "",
-          teacherName: teacher.fullName || teacher.name || "নাম পাওয়া যায়নি",
-          teacherEmail: teacher.email || "",
-          designation: normDesignation,
-          category: teacher.category || getTeacherCategory(normDesignation),
-          phone: teacher.phone || teacher.mobile || "",
-          presentDays,
-          onTimeDays,
-          lateDays,
-          earlyExitDays,
-          absentDays,
-          attendanceRate,
-          lateComments,
-          earlyComments,
-        });
-      }
+      const representativeWorkingDays =
+        report.nonResidentialTeachers[0]?.summary?.totalWorkingDays ??
+        report.residentialTeachers[0]?.summary?.totalWorkingDays ??
+        distinctDates.length;
 
       res.status(200).json({
         success: true,
-        month,
-        totalTeachers: unifiedCatalog.length,
-        totalWorkingDays,
+        month: report.month,
+        year: report.year,
+        monthNumber: report.monthNumber,
+        daysInMonth: report.daysInMonth,
+        totalTeachers: report.totalTeachers,
+        nonResidentialCount: report.nonResidentialCount,
+        residentialCount: report.residentialCount,
+        totalWorkingDays: representativeWorkingDays,
         distinctDates,
-        summary: teacherSummaries,
-        teachersSummary: teacherSummaries,
+        offDays: offDaysList,
+        nonResidentialTeachers: report.nonResidentialTeachers,
+        residentialTeachers: report.residentialTeachers,
+        allTeachers: report.allTeachers,
+        // Backwards-compatible summary fields
+        summary: report.allTeachers,
+        teachersSummary: report.allTeachers,
       });
     } catch (error) {
-      console.error("Monthly attendance summary error:", error);
+      console.error("Monthly attendance report error:", error);
       res.status(500).json({
         success: false,
         message: "মাসিক শিক্ষক হাজিরা লোড করতে সমস্যা হয়েছে।",
         error: error.message,
       });
     }
-  });
+  };
+
+  router.get("/api/admin/teachers-attendance/monthly", monthlyTeachersAttendanceHandler);
+  router.get("/api/admin/teachers-attendance/monthly-sheet", monthlyTeachersAttendanceHandler);
 
   /**
    * এডমিন: সকল শিক্ষক তালিকা (ID Card & Management)
@@ -1573,22 +2263,12 @@ function teacherRoutes(collections) {
 
       const rawTeachers = search
         ? unifiedCatalog.filter((t) => {
-            const nameMatch = (t.fullName || t.name || "")
-              .toLowerCase()
-              .includes(search);
-            const desigMatch = (t.designation || "")
-              .toLowerCase()
-              .includes(search);
+            const nameMatch = (t.fullName || t.name || "").toLowerCase().includes(search);
+            const desigMatch = (t.designation || "").toLowerCase().includes(search);
             const emailMatch = (t.email || "").toLowerCase().includes(search);
-            const phoneMatch = (t.phone || t.mobile || "")
-              .toLowerCase()
-              .includes(search);
-            const idMatch = (t.teacherId || t.idNo || "")
-              .toLowerCase()
-              .includes(search);
-            return (
-              nameMatch || desigMatch || emailMatch || phoneMatch || idMatch
-            );
+            const phoneMatch = (t.phone || t.mobile || "").toLowerCase().includes(search);
+            const idMatch = (t.teacherId || t.idNo || "").toLowerCase().includes(search);
+            return nameMatch || desigMatch || emailMatch || phoneMatch || idMatch;
           })
         : unifiedCatalog;
 
@@ -1654,9 +2334,7 @@ function teacherRoutes(collections) {
       let filter = {};
       if (ObjectId.isValid(targetId)) {
         try {
-          filter = {
-            $or: [{ _id: new ObjectId(targetId) }, { _id: targetId }],
-          };
+          filter = { $or: [{ _id: new ObjectId(targetId) }, { _id: targetId }] };
         } catch {
           filter = { _id: targetId };
         }
@@ -1680,9 +2358,7 @@ function teacherRoutes(collections) {
             .catch(() => null);
         }
         if (userDoc && userDoc.email) {
-          const escapedEmail = String(userDoc.email)
-            .trim()
-            .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const escapedEmail = String(userDoc.email).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           const emailFilter = {
             email: { $regex: new RegExp("^" + escapedEmail + "$", "i") },
           };
@@ -1698,7 +2374,7 @@ function teacherRoutes(collections) {
                 createdAt: new Date(),
               },
             },
-            { upsert: true },
+            { upsert: true }
           );
         }
       }

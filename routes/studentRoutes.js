@@ -120,12 +120,86 @@ function studentRoutes(collections, helpers) {
       const total = await studentsCollection.countDocuments(filter);
       const totalPages = Math.ceil(total / limitNum) || 1;
 
+      // Compute division breakdown counts matching the active filters
+      const preHifzHifzFilter = {
+        ...filter,
+        $or: [{ "divisionPreHifz.active": true }, { "divisionHifz.active": true }],
+      };
+      const academyFilter = {
+        ...filter,
+        "divisionAcademy.active": true,
+      };
+
+      const [preHifzHifzTotal, academyTotal] = await Promise.all([
+        studentsCollection.countDocuments(preHifzHifzFilter),
+        studentsCollection.countDocuments(academyFilter),
+      ]);
+
+      // Enforce canonical class-wise ordering: Play -> Nursery -> ... -> Class 10 -> Pre-Hifz -> Hifz
+      const pipeline = [
+        { $match: filter },
+        {
+          $addFields: {
+            extractedClass: {
+              $cond: [
+                { $eq: ["$divisionAcademy.active", true] },
+                { $ifNull: ["$divisionAcademy.class", ""] },
+                {
+                  $cond: [
+                    { $eq: ["$divisionPreHifz.active", true] },
+                    { $ifNull: ["$divisionPreHifz.class", ""] },
+                    {
+                      $cond: [
+                        { $eq: ["$divisionHifz.active", true] },
+                        { $ifNull: ["$divisionHifz.class", ""] },
+                        { $ifNull: ["$officeUse.recommendedClass", ""] },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+        {
+          $addFields: {
+            classRank: {
+              $switch: {
+                branches: [
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "প্লে|play", options: "i" } }, then: 10 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "নার্সারি|নার্সারী|nursery", options: "i" } }, then: 20 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "কেজি|kg", options: "i" } }, then: 30 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "প্রথম|১ম|one", options: "i" } }, then: 40 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "দ্বিতীয়|দ্বীতিয়|২য়|two", options: "i" } }, then: 50 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "তৃতীয়|৩য়|three", options: "i" } }, then: 60 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "চতুর্থ|৪র্থ|four", options: "i" } }, then: 70 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "পঞ্চম|৫ম|five", options: "i" } }, then: 80 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "ষষ্ঠ|৬ষ্ঠ|six", options: "i" } }, then: 90 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "সপ্তম|৭ম|seven", options: "i" } }, then: 100 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "অষ্টম|৮ম|eight", options: "i" } }, then: 110 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "নবম|৯ম|nine", options: "i" } }, then: 120 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "দশম|১০ম|ten", options: "i" } }, then: 130 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "১১|একাদশ", options: "i" } }, then: 140 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "১২|দ্বাদশ", options: "i" } }, then: 150 },
+                  { case: { $or: [{ $eq: ["$divisionPreHifz.active", true] }, { $regexMatch: { input: "$extractedClass", regex: "কায়দা|আমপারা" } }] }, then: 200 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "নাজেরা|নাযেরা" } }, then: 210 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "সবক" } }, then: 220 },
+                  { case: { $regexMatch: { input: "$extractedClass", regex: "শুনানি" } }, then: 230 },
+                  { case: { $or: [{ $eq: ["$divisionHifz.active", true] }, { $regexMatch: { input: "$extractedClass", regex: "হিফজ" } }] }, then: 240 },
+                ],
+                default: 900,
+              },
+            },
+          },
+        },
+        { $sort: { classRank: 1, roll: 1, studentId: 1 } },
+        { $skip: skip },
+        { $limit: limitNum },
+        { $project: { extractedClass: 0, classRank: 0 } },
+      ];
+
       const students = await studentsCollection
-        .find(filter)
-        .sort({ roll: 1, studentId: 1 })
-        .collation({ locale: "en", numericOrdering: true })
-        .skip(skip)
-        .limit(limitNum)
+        .aggregate(pipeline, { collation: { locale: "en", numericOrdering: true } })
         .toArray();
 
       // ৩. ফ্রন্টএন্ডের প্রত্যাশিত ফরম্যাটে রেসপন্স পাঠানো
@@ -139,6 +213,11 @@ function studentRoutes(collections, helpers) {
         totalCount: total,
         count: students.length,
         currentPage: pageNum,
+        stats: {
+          total: total,
+          preHifzHifz: preHifzHifzTotal,
+          academy: academyTotal,
+        },
       });
     } catch (error) {
       console.error("Fetch Students API Error:", error);
@@ -156,43 +235,426 @@ function studentRoutes(collections, helpers) {
   router.patch("/api/students/:id/seat-plan", async (req, res) => {
     try {
       const { id } = req.params;
-      const { hallNo, seatNo } = req.body;
+      const { hallNo, benchNo, seatNo, academicYear, examName, year, semester, sessionYear } = req.body;
 
-      let filter;
-      try {
-        filter = { _id: new ObjectId(id) };
-      } catch (e) {
-        filter = { studentId: id };
-      }
-
-      const updateDoc = {
-        $set: {
-          "seatPlan.hallNo": hallNo,
-          "seatPlan.seatNo": seatNo,
-          hallNo: hallNo,
-          seatNo: seatNo,
-          updatedAt: new Date(),
-        },
+      const bnToEn = (str) => {
+        if (!str && str !== 0) return "";
+        const bnDigits = { "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4", "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9" };
+        return String(str).replace(/[০-৯]/g, (d) => bnDigits[d] || d);
       };
 
-      const result = await studentsCollection.updateOne(filter, updateDoc);
+      const enToBn = (str) => {
+        if (!str && str !== 0) return "";
+        const enDigits = { "0": "০", "1": "১", "2": "২", "3": "৩", "4": "৪", "5": "৫", "6": "৬", "7": "৭", "8": "৮", "9": "৯" };
+        return String(str).replace(/[0-9]/g, (d) => enDigits[d] || d);
+      };
 
-      if (result.matchedCount === 0) {
+      const extractDigits = (val) => {
+        if (!val && val !== 0) return "";
+        const enStr = bnToEn(val);
+        const match = enStr.match(/\d+/);
+        return match ? match[0] : String(val).trim();
+      };
+
+      const getStudentClassName = (student) => {
+        if (!student) return "N/A";
+        if (student.divisionPreHifz?.active && student.divisionPreHifz.class) {
+          return student.divisionPreHifz.class;
+        }
+        if (student.divisionHifz?.active && student.divisionHifz.class) {
+          return student.divisionHifz.class;
+        }
+        if (student.divisionAcademy?.active && student.divisionAcademy.class) {
+          return student.divisionAcademy.class;
+        }
+        return student.officeUse?.recommendedClass || student.class || "N/A";
+      };
+
+      const getStudentDisplayName = (student) => {
+        if (!student) return "শিক্ষার্থী";
+        return (
+          student.studentNameBangla ||
+          student.studentNameEnglish ||
+          student.name ||
+          "শিক্ষার্থী"
+        );
+      };
+
+      const getStudentRoll = (student) => {
+        if (!student) return "N/A";
+        return (
+          student.roll ||
+          student.officeUse?.rollNumber ||
+          student.studentId ||
+          "N/A"
+        );
+      };
+
+      const cleanHallNo = extractDigits(hallNo);
+      const cleanBenchNo = extractDigits(benchNo);
+      const cleanSeatNo = extractDigits(seatNo);
+
+      let filter;
+      let currentObjectId = null;
+      try {
+        currentObjectId = new ObjectId(id);
+        filter = { _id: currentObjectId };
+      } catch (e) {
+        filter = { studentId: String(id) };
+      }
+
+      const currentStudent = await studentsCollection.findOne(filter);
+      if (!currentStudent) {
         return res.status(404).json({
           success: false,
           message: "শিক্ষার্থী পাওয়া যায়নি।",
         });
       }
+      if (currentStudent._id) {
+        currentObjectId = currentStudent._id;
+      }
+
+      const rawAcademicYear = academicYear || year || sessionYear || currentStudent.academicYear || currentStudent.sessionYear || "";
+      const cleanYear = extractDigits(rawAcademicYear);
+      const bnYear = enToBn(cleanYear);
+      const cleanExamName = String(examName || semester || currentStudent.seatPlan?.examName || currentStudent.examName || "").trim();
+
+      // ডুপ্লিকেট সিট বুকিং প্রতিরোধ: { academicYear, examName, hallNo, seatNo }
+      if (cleanHallNo && cleanSeatNo) {
+        const bnHallNo = enToBn(cleanHallNo);
+        const bnSeatNo = enToBn(cleanSeatNo);
+
+        const conflictQuery = {
+          status: { $regex: /^approved$/i },
+          activity: { $regex: /^active$/i },
+          $and: [
+            {
+              $or: [
+                { hallNo: cleanHallNo },
+                { hallNo: Number(cleanHallNo) },
+                { hallNo: bnHallNo },
+                { hallNo: { $regex: new RegExp(`^(?:(হল|hall)\\s*(নং|no\\.?)?\\s*[-—]?)?\\s*(${cleanHallNo}|${bnHallNo})$`, "i") } },
+                { "seatPlan.hallNo": cleanHallNo },
+                { "seatPlan.hallNo": Number(cleanHallNo) },
+                { "seatPlan.hallNo": bnHallNo },
+                { "seatPlan.hallNo": { $regex: new RegExp(`^(?:(হল|hall)\\s*(নং|no\\.?)?\\s*[-—]?)?\\s*(${cleanHallNo}|${bnHallNo})$`, "i") } },
+              ],
+            },
+            {
+              $or: [
+                { seatNo: cleanSeatNo },
+                { seatNo: Number(cleanSeatNo) },
+                { seatNo: bnSeatNo },
+                { "seatPlan.seatNo": cleanSeatNo },
+                { "seatPlan.seatNo": Number(cleanSeatNo) },
+                { "seatPlan.seatNo": bnSeatNo },
+              ],
+            },
+          ],
+        };
+
+        // বর্তমান শিক্ষার্থীর নিজস্ব রেকর্ড বাদ দেয়া
+        const excludeConditions = [];
+        if (currentObjectId) {
+          excludeConditions.push({ _id: { $ne: currentObjectId } });
+        }
+        if (currentStudent.studentId) {
+          excludeConditions.push({ studentId: { $ne: String(currentStudent.studentId) } });
+        }
+        if (currentStudent.roll) {
+          excludeConditions.push({ roll: { $ne: String(currentStudent.roll) } });
+        }
+        if (excludeConditions.length > 0) {
+          conflictQuery.$and.push(...excludeConditions);
+        }
+
+        if (cleanYear) {
+          conflictQuery.$and.push({
+            $or: [
+              { sessionYear: cleanYear },
+              { sessionYear: bnYear },
+              { sessionYear: { $regex: new RegExp(cleanYear, "i") } },
+              { academicYear: cleanYear },
+              { academicYear: bnYear },
+              { "seatPlan.academicYear": cleanYear },
+              { "seatPlan.academicYear": bnYear },
+              { "seatPlan.sessionYear": cleanYear },
+              { "seatPlan.sessionYear": bnYear },
+            ],
+          });
+        }
+
+        const existingOccupant = await studentsCollection.findOne(conflictQuery);
+        if (existingOccupant) {
+          const occupantName = getStudentDisplayName(existingOccupant);
+          const occupantRoll = getStudentRoll(existingOccupant);
+          const occupantClass = getStudentClassName(existingOccupant);
+          return res.status(409).json({
+            success: false,
+            message: `Seat No ${cleanSeatNo} in Hall ${cleanHallNo} is already booked for ${occupantName} (Roll: ${occupantRoll}, Class: ${occupantClass}).`,
+          });
+        }
+      }
+
+      const updateDoc = {
+        $set: {
+          "seatPlan.hallNo": cleanHallNo,
+          "seatPlan.benchNo": cleanBenchNo,
+          "seatPlan.seatNo": cleanSeatNo,
+          "seatPlan.academicYear": rawAcademicYear || cleanYear || "২০২৬",
+          "seatPlan.examName": cleanExamName,
+          hallNo: cleanHallNo,
+          benchNo: cleanBenchNo,
+          seatNo: cleanSeatNo,
+          academicYear: rawAcademicYear || cleanYear || "২০২৬",
+          examName: cleanExamName,
+          updatedAt: new Date(),
+        },
+      };
+
+      await studentsCollection.updateOne({ _id: currentStudent._id }, updateDoc);
 
       res.status(200).json({
         success: true,
         message: "সিট প্ল্যান সফলভাবে আপডেট করা হয়েছে।",
+        data: {
+          hallNo: cleanHallNo,
+          benchNo: cleanBenchNo,
+          seatNo: cleanSeatNo,
+          academicYear: rawAcademicYear || cleanYear || "২০২৬",
+          examName: cleanExamName,
+        },
       });
     } catch (error) {
       console.error("Update Seat Plan Error:", error);
       res.status(500).json({
         success: false,
         message: "সার্ভারে সিট প্ল্যান আপডেট করতে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  /**
+   * বাল্ক সিট প্ল্যান আপডেট করার API (Bulk update)
+   * Endpoint: POST /api/students/bulk-seat-plan
+   */
+  router.post("/api/students/bulk-seat-plan", async (req, res) => {
+    try {
+      const { updates, academicYear, examName } = req.body;
+      if (!Array.isArray(updates) || updates.length === 0) {
+        return res.status(400).json({ success: false, message: "No updates provided" });
+      }
+
+      const bnToEn = (str) => {
+        if (!str && str !== 0) return "";
+        const bnDigits = { "০": "0", "১": "1", "২": "2", "৩": "3", "৪": "4", "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9" };
+        return String(str).replace(/[০-৯]/g, (d) => bnDigits[d] || d);
+      };
+
+      const enToBn = (str) => {
+        if (!str && str !== 0) return "";
+        const enDigits = { "0": "০", "1": "১", "2": "২", "3": "৩", "4": "৪", "5": "৫", "6": "৬", "7": "৭", "8": "৮", "9": "৯" };
+        return String(str).replace(/[0-9]/g, (d) => enDigits[d] || d);
+      };
+
+      const extractDigits = (val) => {
+        if (!val && val !== 0) return "";
+        const enStr = bnToEn(val);
+        const match = enStr.match(/\d+/);
+        return match ? match[0] : String(val).trim();
+      };
+
+      const getStudentClassName = (student) => {
+        if (!student) return "N/A";
+        if (student.divisionPreHifz?.active && student.divisionPreHifz.class) {
+          return student.divisionPreHifz.class;
+        }
+        if (student.divisionHifz?.active && student.divisionHifz.class) {
+          return student.divisionHifz.class;
+        }
+        if (student.divisionAcademy?.active && student.divisionAcademy.class) {
+          return student.divisionAcademy.class;
+        }
+        return student.officeUse?.recommendedClass || student.class || "N/A";
+      };
+
+      const getStudentDisplayName = (student) => {
+        if (!student) return "শিক্ষার্থী";
+        return (
+          student.studentNameBangla ||
+          student.studentNameEnglish ||
+          student.name ||
+          "শিক্ষার্থী"
+        );
+      };
+
+      const getStudentRoll = (student) => {
+        if (!student) return "N/A";
+        return (
+          student.roll ||
+          student.officeUse?.rollNumber ||
+          student.studentId ||
+          "N/A"
+        );
+      };
+
+      // ব্যাচের ভেতরে কোনো অভ্যন্তরীণ সিট ডুপ্লিকেশন আছে কিনা তা পরীক্ষা
+      const batchSeen = new Map();
+      for (const u of updates) {
+        const cleanHallNo = extractDigits(u.hallNo);
+        const cleanSeatNo = extractDigits(u.seatNo);
+        if (cleanHallNo && cleanSeatNo) {
+          const key = `${cleanHallNo}-${cleanSeatNo}`;
+          if (batchSeen.has(key)) {
+            const prev = batchSeen.get(key);
+            if (String(prev.id) !== String(u.id)) {
+              return res.status(409).json({
+                success: false,
+                message: `Seat No ${cleanSeatNo} in Hall ${cleanHallNo} is already assigned multiple times in this batch.`,
+              });
+            }
+          }
+          batchSeen.set(key, u);
+        }
+      }
+
+      // প্রতিটি আপডেটের জন্য ডাটাবেজে কনফ্লিক্ট চেক
+      for (const u of updates) {
+        const cleanHallNo = extractDigits(u.hallNo);
+        const cleanSeatNo = extractDigits(u.seatNo);
+
+        if (cleanHallNo && cleanSeatNo) {
+          let studentFilter;
+          let currentObjectId = null;
+          try {
+            currentObjectId = new ObjectId(u.id);
+            studentFilter = { _id: currentObjectId };
+          } catch (e) {
+            studentFilter = { studentId: String(u.id) };
+          }
+
+          const currentStudent = await studentsCollection.findOne(studentFilter);
+          if (currentStudent?._id) currentObjectId = currentStudent._id;
+
+          const rawYear = u.academicYear || academicYear || u.sessionYear || currentStudent?.academicYear || currentStudent?.sessionYear || "";
+          const cleanYear = extractDigits(rawYear);
+          const bnYear = enToBn(cleanYear);
+          const cleanExam = String(u.examName || examName || currentStudent?.seatPlan?.examName || currentStudent?.examName || "").trim();
+          const bnHallNo = enToBn(cleanHallNo);
+          const bnSeatNo = enToBn(cleanSeatNo);
+
+          const conflictQuery = {
+            status: { $regex: /^approved$/i },
+            activity: { $regex: /^active$/i },
+            $and: [
+              {
+                $or: [
+                  { hallNo: cleanHallNo },
+                  { hallNo: Number(cleanHallNo) },
+                  { hallNo: bnHallNo },
+                  { hallNo: { $regex: new RegExp(`^(?:(হল|hall)\\s*(নং|no\\.?)?\\s*[-—]?)?\\s*(${cleanHallNo}|${bnHallNo})$`, "i") } },
+                  { "seatPlan.hallNo": cleanHallNo },
+                  { "seatPlan.hallNo": Number(cleanHallNo) },
+                  { "seatPlan.hallNo": bnHallNo },
+                  { "seatPlan.hallNo": { $regex: new RegExp(`^(?:(হল|hall)\\s*(নং|no\\.?)?\\s*[-—]?)?\\s*(${cleanHallNo}|${bnHallNo})$`, "i") } },
+                ],
+              },
+              {
+                $or: [
+                  { seatNo: cleanSeatNo },
+                  { seatNo: Number(cleanSeatNo) },
+                  { seatNo: bnSeatNo },
+                  { "seatPlan.seatNo": cleanSeatNo },
+                  { "seatPlan.seatNo": Number(cleanSeatNo) },
+                  { "seatPlan.seatNo": bnSeatNo },
+                ],
+              },
+            ],
+          };
+
+          const exclude = [];
+          if (currentObjectId) exclude.push({ _id: { $ne: currentObjectId } });
+          if (currentStudent?.studentId) exclude.push({ studentId: { $ne: String(currentStudent.studentId) } });
+          if (currentStudent?.roll) exclude.push({ roll: { $ne: String(currentStudent.roll) } });
+          if (exclude.length > 0) conflictQuery.$and.push(...exclude);
+
+          if (cleanYear) {
+            conflictQuery.$and.push({
+              $or: [
+                { sessionYear: cleanYear },
+                { sessionYear: bnYear },
+                { sessionYear: { $regex: new RegExp(cleanYear, "i") } },
+                { academicYear: cleanYear },
+                { academicYear: bnYear },
+                { "seatPlan.academicYear": cleanYear },
+                { "seatPlan.academicYear": bnYear },
+                { "seatPlan.sessionYear": cleanYear },
+                { "seatPlan.sessionYear": bnYear },
+              ],
+            });
+          }
+
+          const existingOccupant = await studentsCollection.findOne(conflictQuery);
+          if (existingOccupant) {
+            const occupantName = getStudentDisplayName(existingOccupant);
+            const occupantRoll = getStudentRoll(existingOccupant);
+            const occupantClass = getStudentClassName(existingOccupant);
+            return res.status(409).json({
+              success: false,
+              message: `Seat No ${cleanSeatNo} in Hall ${cleanHallNo} is already booked for ${occupantName} (Roll: ${occupantRoll}, Class: ${occupantClass}).`,
+            });
+          }
+        }
+      }
+
+      const bulkOps = updates.map((u) => {
+        let filter;
+        try {
+          filter = { _id: new ObjectId(u.id) };
+        } catch (e) {
+          filter = { studentId: String(u.id) };
+        }
+
+        const cleanHallNo = extractDigits(u.hallNo);
+        const cleanBenchNo = extractDigits(u.benchNo);
+        const cleanSeatNo = extractDigits(u.seatNo);
+        const rawYear = u.academicYear || academicYear || u.sessionYear || "";
+        const cleanExam = String(u.examName || examName || "").trim();
+
+        return {
+          updateOne: {
+            filter,
+            update: {
+              $set: {
+                "seatPlan.hallNo": cleanHallNo,
+                "seatPlan.benchNo": cleanBenchNo,
+                "seatPlan.seatNo": cleanSeatNo,
+                "seatPlan.academicYear": rawYear || "২০২৬",
+                "seatPlan.examName": cleanExam,
+                hallNo: cleanHallNo,
+                benchNo: cleanBenchNo,
+                seatNo: cleanSeatNo,
+                academicYear: rawYear || "২০২৬",
+                examName: cleanExam,
+                updatedAt: new Date(),
+              },
+            },
+          },
+        };
+      });
+
+      const bulkResult = await studentsCollection.bulkWrite(bulkOps);
+
+      res.status(200).json({
+        success: true,
+        message: "সকল সিট প্ল্যান সফলভাবে আপডেট করা হয়েছে।",
+        modifiedCount: bulkResult.modifiedCount,
+      });
+    } catch (error) {
+      console.error("Bulk Seat Plan Error:", error);
+      res.status(500).json({
+        success: false,
+        message: "সার্ভারে বাল্ক সিট প্ল্যান আপডেট করতে সমস্যা হয়েছে।",
       });
     }
   });
@@ -371,6 +833,154 @@ function studentRoutes(collections, helpers) {
       res.status(500).json({
         success: false,
         message: "সার্ভারে স্ট্যাটাস পরিবর্তন করতে সমস্যা হয়েছে।",
+        error: error.message,
+      });
+    }
+  });
+
+  /**
+   * অভিভাবক ডিরেক্টরি (Server-Side Filtered, Class-Ordered, Paginated Guardian List)
+   * Endpoint: GET /api/students/parents-directory?class=...&division=...&search=...&page=1&limit=30
+   */
+  router.get("/api/students/parents-directory", async (req, res) => {
+    try {
+      const {
+        class: className,
+        division,
+        search,
+        sessionYear,
+        page,
+        limit,
+      } = req.query;
+
+      const andClauses = [
+        { status: { $regex: /^approved$/i } },
+        { activity: "active" },
+      ];
+
+      if (sessionYear && sessionYear !== "all") {
+        const cleanY = sanitizeYear(sessionYear);
+        andClauses.push({ sessionYear: { $regex: new RegExp(`^${cleanY}`) } });
+      }
+      if (division && division !== "all") {
+        if (division === "preHifz") andClauses.push({ "divisionPreHifz.active": true });
+        else if (division === "hifz") andClauses.push({ "divisionHifz.active": true });
+        else if (division === "academy") andClauses.push({ "divisionAcademy.active": true });
+      }
+      if (className && className !== "all") {
+        andClauses.push({
+          $or: [
+            { "divisionAcademy.class": className },
+            { "divisionHifz.class": className },
+            { "divisionPreHifz.class": className },
+            { "officeUse.recommendedClass": className },
+          ],
+        });
+      }
+      if (search && String(search).trim()) {
+        const rx = { $regex: String(search).trim(), $options: "i" };
+        andClauses.push({
+          $or: [
+            { studentNameBangla: rx },
+            { studentNameEnglish: rx },
+            { studentId: rx },
+            { fatherNameBangla: rx },
+            { fatherNameEnglish: rx },
+            { fatherMobile: rx },
+            { motherNameBangla: rx },
+            { motherMobile: rx },
+            { guardianName: rx },
+            { guardianMobile: rx },
+          ],
+        });
+      }
+
+      const filter = { $and: andClauses };
+      const pageNum = Math.max(1, parseInt(page, 10) || 1);
+      const limitNum = Math.max(1, Math.min(500, parseInt(limit, 10) || 50));
+      const skip = (pageNum - 1) * limitNum;
+
+      const total = await studentsCollection.countDocuments(filter);
+
+      const docs = await studentsCollection
+        .find(filter)
+        .project({
+          studentId: 1,
+          roll: 1,
+          studentNameBangla: 1,
+          studentNameEnglish: 1,
+          sessionYear: 1,
+          fatherNameBangla: 1,
+          fatherNameEnglish: 1,
+          fatherMobile: 1,
+          fatherOccupation: 1,
+          motherNameBangla: 1,
+          motherMobile: 1,
+          guardianName: 1,
+          guardianMobile: 1,
+          guardianRelation: 1,
+          currentAddress: 1,
+          permanentAddress: 1,
+          divisionAcademy: 1,
+          divisionHifz: 1,
+          divisionPreHifz: 1,
+          officeUse: 1,
+        })
+        .sort({ roll: 1, studentId: 1 })
+        .collation({ locale: "en", numericOrdering: true })
+        .skip(skip)
+        .limit(limitNum)
+        .toArray();
+
+      const data = docs.map((s) => {
+        const resolvedClass =
+          (s.divisionAcademy?.active && s.divisionAcademy.class) ||
+          (s.divisionPreHifz?.active && s.divisionPreHifz.class) ||
+          (s.divisionHifz?.active && s.divisionHifz.class) ||
+          s.officeUse?.recommendedClass ||
+          "N/A";
+        const resolvedDivision = s.divisionAcademy?.active
+          ? "একাডেমিক"
+          : s.divisionPreHifz?.active
+            ? "প্রি-হিফজ"
+            : s.divisionHifz?.active
+              ? "হিফজ"
+              : "সাধারণ";
+        return {
+          _id: s._id,
+          studentId: s.studentId || "",
+          roll: s.roll || s.officeUse?.rollNumber || "",
+          studentName: s.studentNameBangla || s.studentNameEnglish || "",
+          className: resolvedClass,
+          division: resolvedDivision,
+          sessionYear: s.sessionYear || "",
+          fatherName: s.fatherNameBangla || s.fatherNameEnglish || "",
+          fatherMobile: s.fatherMobile || "",
+          fatherOccupation: s.fatherOccupation || "",
+          motherName: s.motherNameBangla || "",
+          motherMobile: s.motherMobile || "",
+          guardianName:
+            s.guardianName || s.fatherNameBangla || s.motherNameBangla || "",
+          guardianMobile:
+            s.guardianMobile || s.fatherMobile || s.motherMobile || "",
+          guardianRelation: s.guardianRelation || "পিতা",
+          address: s.currentAddress || s.permanentAddress || {},
+        };
+      });
+
+      res.status(200).json({
+        success: true,
+        total,
+        page: pageNum,
+        limit: limitNum,
+        totalPages: Math.ceil(total / limitNum) || 1,
+        data,
+      });
+    } catch (error) {
+      console.error("Parents Directory API Error:", error);
+      res.status(500).json({
+        success: false,
+        message: "অভিভাবকদের তথ্য লোড করতে ব্যর্থ হয়েছে।",
         error: error.message,
       });
     }

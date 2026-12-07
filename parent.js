@@ -1,4 +1,5 @@
 const { ObjectId } = require("mongodb");
+const institutionConfig = require("./config/institutionConfig");
 
 function parentRoutes(app, db) {
   const studentsCol = db.collection("students");
@@ -770,9 +771,7 @@ function parentRoutes(app, db) {
           sessionYear,
           section: student.section || "ক (আবু বকর রা.)",
           shift: student.shift || "দিবা / সকাল",
-          institutionName:
-            process.env.INSTITUTION_NAME_BN ||
-            "আস সালাম আইডিয়াল মাদরাসা (এইম) পূর্বাচল",
+          institutionName: "দারুল উলুম আল-ইসলামিয়া হাবিবগঞ্জ",
         },
         periods,
         days: ["শনিবার", "রবিবার", "সোমবার", "মঙ্গলবার", "বুধবার", "বৃহস্পতিবার"],
@@ -886,7 +885,7 @@ function parentRoutes(app, db) {
           hallNo: student.hallNo || "১০১",
           seatNo: student.seatNo || "১২",
           previousInstitutionName: student.previousInstitutionName || "নূরানী তালিমুল কুরআন মাদরাসা",
-          previousInstitutionAddress: student.previousInstitutionAddress || "শায়েস্তাগঞ্জ, হবিগঞ্জ",
+          previousInstitutionAddress: student.previousInstitutionAddress || institutionConfig.address.shortBn,
           previousClass: student.previousClass || "চতুর্থ শ্রেণি",
 
           // Parents Details
@@ -896,7 +895,7 @@ function parentRoutes(app, db) {
             mobile: student.fatherMobile || "০১৭১২-৩৪৫৬৭৮",
             nid: student.fatherNid || "1982361234567890",
             profession: student.fatherProfession || "ব্যবসায়ী",
-            email: student.fatherEmail || "rafiqul.habiganj@gmail.com",
+            email: student.fatherEmail || institutionConfig.contacts.email,
             status: student.fatherStatus || "জীবিত",
           },
           mother: {
@@ -929,8 +928,8 @@ function parentRoutes(app, db) {
                   student.currentAddress?.district ? `জেলা: ${student.currentAddress.district}` : null,
                 ]
                   .filter(Boolean)
-                  .join(", ") || "মাদরাসা রোড, থানা: সদর, জেলা: হবিগঞ্জ"
-              : student.currentAddress || "মাদরাসা রোড, থানা: সদর, জেলা: হবিগঞ্জ",
+                  .join(", ") || institutionConfig.address.bn
+              : student.currentAddress || institutionConfig.address.bn,
           permanentAddress:
             typeof student.permanentAddress === "object"
               ? [
@@ -942,8 +941,8 @@ function parentRoutes(app, db) {
                   student.permanentAddress?.district ? `জেলা: ${student.permanentAddress.district}` : null,
                 ]
                   .filter(Boolean)
-                  .join(", ") || "গ্রাম: সুলতানশী, ডাকঘর: হবিগঞ্জ সদর, জেলা: হবিগঞ্জ"
-              : student.permanentAddress || "গ্রাম: সুলতানশী, ডাকঘর: হবিগঞ্জ সদর, জেলা: হবিগঞ্জ",
+                  .join(", ") || institutionConfig.address.bn
+              : student.permanentAddress || institutionConfig.address.bn,
           referenceName: student.referenceName || "মাওলানা আব্দুর রহমান (খতিব, কেন্দ্রীয় জামে মসজিদ)",
           referenceMobile: student.referenceMobile || "০১৮১১-২২৩৩৪৪",
           primaryContactMethod: student.primaryContactMethod || "মোবাইল ফোন (কল / এসএমএস)",
@@ -1031,7 +1030,7 @@ function parentRoutes(app, db) {
             category: "পরীক্ষা",
             date: "২০২৬-১০-০১",
             urgency: "জরুরি",
-            referenceNo: "AIM/NOT/2026/104",
+            referenceNo: `${institutionConfig.name.short}/NOT/2026/104`,
             publisher: "পরীক্ষা নিয়ন্ত্রক ও নাজেমে তা'লীমাত",
             isTicker: true,
           },
@@ -1043,7 +1042,7 @@ function parentRoutes(app, db) {
             category: "একাডেমিক",
             date: "২০২৬-০৯-২৮",
             urgency: "সাধারণ",
-            referenceNo: "AIM/NOT/2026/098",
+            referenceNo: `${institutionConfig.name.short}/NOT/2026/098`,
             publisher: "প্রধান মুফতি ও বিভাগীয় প্রধান",
             isTicker: true,
           },
@@ -1055,7 +1054,7 @@ function parentRoutes(app, db) {
             category: "ফি ও একাউন্টিং",
             date: "২০২৬-০৯-২৫",
             urgency: "সাধারণ",
-            referenceNo: "AIM/NOT/2026/095",
+            referenceNo: `${institutionConfig.name.short}/NOT/2026/095`,
             publisher: "হিসাবরক্ষণ শাখা",
             isTicker: false,
           },
@@ -1067,7 +1066,7 @@ function parentRoutes(app, db) {
             category: "সাধারণ",
             date: "২০২৬-০৯-২০",
             urgency: "বিশেষ",
-            referenceNo: "AIM/NOT/2026/091",
+            referenceNo: `${institutionConfig.name.short}/NOT/2026/091`,
             publisher: "মুহতামিম / প্রিন্সিপাল",
             isTicker: false,
           },

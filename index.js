@@ -4,7 +4,9 @@ const express = require("express");
 const cors = require("cors");
 
 // 1. Config & Utilities
-const { connectDB, dbProxy, collectionsProxy } = require("./config/db");
+// const { corsOptions, handlePreflight } = require("./config/corsOptions");
+const { connectDB } = require("./config/db");
+const institutionConfig = require("./config/institutionConfig");
 const { createAuthHelpers } = require("./utils/authHelpers");
 const { errorHandler, notFoundHandler } = require("./middleware/errorHandler");
 
@@ -23,6 +25,9 @@ const authRoutes = require("./routes/authRoutes");
 const routineRoutes = require("./routes/routineRoutes");
 const syllabusRoutes = require("./routes/syllabusRoutes");
 const resultRoutes = require("./routes/resultRoutes");
+const parentFeedbackRoutes = require("./routes/parentFeedbackRoutes");
+const adminDashboardRoutes = require("./routes/adminDashboardRoutes");
+const assistantRoutes = require("./routes/assistantRoutes");
 
 // 3. Domain Modules
 const administrationRoutes = require("./routes/administrationRoutes");
@@ -35,84 +40,58 @@ const port = process.env.PORT || 8000;
 
 // Global Middleware Configurations
 app.use(cors());
+// app.use(handlePreflight);
 app.use(express.json());
 
-// Serverless Database Connection Boundary Middleware
-app.use(async (req, res, next) => {
-  // Skip DB connection for root health check endpoint
-  if (req.path === "/" || req.path === "/health") {
-    return next();
-  }
+async function run() {
   try {
-    await connectDB();
-    next();
-  } catch (err) {
-    console.error("Database connection middleware error:", err.message);
-    return res.status(500).json({
-      success: false,
-      message: "Database connection failed",
-      error: err.message,
+    // Database Connection (স্বয়ংক্রিয় রিট্রাই সহ)
+    const { database, collections } = await connectDB();
+
+    // অথেনটিকেশন ও আরবেক (RBAC) হেল্পার
+    const authHelpers = createAuthHelpers(collections);
+
+    // Mount Modular Domain Feature Routers
+    app.use(studentRoutes(collections, authHelpers, database));
+    app.use(admissionRoutes(collections, authHelpers, database));
+    app.use(admitCardRoutes(collections, authHelpers, database));
+    app.use(attendanceRoutes(collections, authHelpers, database));
+    app.use(examRoutes(collections, authHelpers, database));
+    app.use(galleryRoutes(collections, authHelpers, database));
+    app.use(financeRoutes(collections, authHelpers, database));
+    app.use(teacherRoutes(collections, authHelpers, database));
+    app.use(staffRoutes(collections, authHelpers, database));
+    app.use(userRoutes(collections, authHelpers, database));
+    app.use(authRoutes(collections, authHelpers, database));
+    app.use(routineRoutes(collections, authHelpers, database));
+    app.use(syllabusRoutes(collections, authHelpers, database));
+    app.use(resultRoutes(collections, authHelpers, database));
+    app.use(parentFeedbackRoutes(collections, authHelpers, database));
+    app.use(adminDashboardRoutes(collections, authHelpers, database));
+    app.use(assistantRoutes(collections, authHelpers, database));
+
+    // Mount Existing Domain Modules
+    administrationRoutes(app, database);
+    noticeRoutes(app, database);
+    smartClassroomRoutes(app, database);
+    parentRoutes(app, database);
+
+    // মূল রুট
+    app.get("/", (req, res) => {
+      res.send(`${institutionConfig.name.fullEn} Server is Running!`);
     });
+
+    // গ্লোবাল এরর হ্যান্ডলার (CORS ত্রুটি সহ) ও 404 Fallback
+    app.use(notFoundHandler);
+    app.use(errorHandler);
+
+    // সার্ভার চালুকরণ (MongoDB কানেকশনের পর)
+    app.listen(port, () => {
+      console.log(`Server is running on port: ${port}`);
+    });
+  } catch (error) {
+    console.error("MongoDB কানেকশন ত্রুটি:", error);
   }
-});
-
-// Authentication & RBAC Helpers using dynamic collections proxy
-const authHelpers = createAuthHelpers(collectionsProxy);
-
-// Mount Modular Domain Feature Routers synchronously
-app.use(studentRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(admissionRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(admitCardRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(attendanceRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(examRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(galleryRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(financeRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(teacherRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(staffRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(userRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(authRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(routineRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(syllabusRoutes(collectionsProxy, authHelpers, dbProxy));
-app.use(resultRoutes(collectionsProxy, authHelpers, dbProxy));
-
-// Mount Existing Domain Modules
-administrationRoutes(app, dbProxy, authHelpers);
-noticeRoutes(app, dbProxy);
-smartClassroomRoutes(app, dbProxy);
-parentRoutes(app, dbProxy);
-
-// Root Health & Verification Route
-app.get("/", (req, res) => {
-  return res.status(200).send("As-Salam Ideal Madrasah (AIM) Purbachal Server is Running!");
-});
-
-app.get("/health", (req, res) => {
-  return res.status(200).json({
-    status: "ok",
-    timestamp: new Date().toISOString(),
-    uptime: process.uptime(),
-  });
-});
-
-// Global Error Handling & 404 Fallback
-app.use(notFoundHandler);
-app.use(errorHandler);
-
-// Standalone Server Startup (only in non-serverless local environments)
-if (require.main === module && !process.env.VERCEL) {
-  connectDB()
-    .then(() => {
-      app.listen(port, () => {
-        console.log(`Server is running on port: ${port}`);
-      });
-    })
-    .catch((err) => {
-      console.error("Local MongoDB connection error:", err.message);
-      app.listen(port, () => {
-        console.log(`Server is running on port: ${port} (awaiting database connection)`);
-      });
-    });
 }
 
-// Export default app for Vercel Serverless Function bridge
-module.exports = app;
+run().catch(console.dir);

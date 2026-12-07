@@ -1,7 +1,7 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
 const {
-  validateAttendanceLocation,
+  isWithinMadrasaGeofence,
   getDhakaTime,
   evaluateStaffCheckInStatus,
   evaluateStaffCheckOutStatus,
@@ -9,10 +9,17 @@ const {
   STAFF_ATTENDANCE_RULES,
   MADRASA_LOCATION,
 } = require("../utils/attendanceConfig");
+const { getOffDayForDate, getOffDaysMapForMonth } = require("../utils/offDayHelpers");
+const institutionConfig = require("../config/institutionConfig");
 
 function staffRoutes(collections, authHelpers, database) {
   const router = express.Router();
-  const { staffCollection, staffAttendanceCollection, usersCollection } = collections;
+  const {
+    staffCollection,
+    staffAttendanceCollection,
+    usersCollection,
+    offDaysCollection,
+  } = collections;
 
   // Helper to resolve staff user from request
   async function getStaffUser(req, body = {}) {
@@ -71,14 +78,13 @@ function staffRoutes(collections, authHelpers, database) {
     };
   }
 
-  // Helper to resolve active staff collection (staff or staffs)
+  // Helper to resolve active staff collection (staffs or staff)
   const getActiveStaffCol = async () => {
+    if (collections.staffsCollection) return collections.staffsCollection;
     if (database) {
       try {
-        const staffCount = await staffCollection.countDocuments();
-        if (staffCount > 0) return staffCollection;
-        const staffsCount = await database.collection("staffs").countDocuments();
-        if (staffsCount > 0) return database.collection("staffs");
+        const count = await database.collection("staffs").countDocuments();
+        if (count > 0) return database.collection("staffs");
       } catch (_) {}
     }
     return staffCollection;
@@ -379,7 +385,7 @@ function staffRoutes(collections, authHelpers, database) {
           finalStaffId = existing.staffId;
         } else {
           const count = await staffCollection.countDocuments();
-          finalStaffId = "ID NO-AIM ST-" + String(count + 1).padStart(3, "0");
+          finalStaffId = `ID NO-${institutionConfig.name.short} ST-${String(count + 1).padStart(3, "0")}`;
         }
       }
 
@@ -489,17 +495,52 @@ function staffRoutes(collections, authHelpers, database) {
         });
       }
 
-      const locCheck = validateAttendanceLocation({ lat, lng, accuracy });
-      if (!locCheck.ok) {
-        return res.status(locCheck.status).json(locCheck.payload);
+      if (lat === undefined || lng === undefined || lat === null || lng === null) {
+        return res.status(400).json({
+          success: false,
+          message: "ডিভাইসের GPS অবস্থান (Latitude ও Longitude) প্রয়োজন। অনুগ্রহ করে ব্রাউজারের লোকেশন পারমিশন অন করুন।",
+        });
       }
 
-      const {
-        lat: effectiveLat,
-        lng: effectiveLng,
-        accuracy: effectiveAccuracy,
-        geofenceResult,
-      } = locCheck;
+      const effectiveLat = Number(lat);
+      const effectiveLng = Number(lng);
+      const effectiveAccuracy = Number.isFinite(Number(accuracy)) ? Math.round(Number(accuracy)) : 0;
+
+      if (
+        effectiveAccuracy > 0 &&
+        MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS &&
+        effectiveAccuracy > MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: `আপনার ডিভাইসের GPS সংকেত অত্যন্ত দুর্বল (Accuracy: ±${effectiveAccuracy} মিটার)। অনুগ্রহ করে খোলা স্থানে গিয়ে পুনরায় লোকেশন রিফ্রেশ করুন।`,
+          accuracy: effectiveAccuracy,
+        });
+      }
+
+      const geofenceResult = isWithinMadrasaGeofence(
+        effectiveLat,
+        effectiveLng,
+        MADRASA_LOCATION.RADIUS_METERS,
+        effectiveAccuracy
+      );
+
+      if (!geofenceResult.isValidCoords) {
+        return res.status(400).json({
+          success: false,
+          message: "অবৈধ GPS স্থানাঙ্ক শনাক্ত হয়েছে। অনুগ্রহ করে পুনরায় লোকেশন রিফ্রেশ করুন।",
+        });
+      }
+
+      if (!geofenceResult.isInside) {
+        return res.status(403).json({
+          success: false,
+          message: `হাজিরা দিতে আপনাকে অবশ্যই মাদরাসা প্রাঙ্গণে (${geofenceResult.threshold} মিটারের মধ্যে) থাকতে হবে। আপনার বর্তমান দূরত্ব: ${geofenceResult.distance} মিটার।`,
+          distance: geofenceResult.distance,
+          threshold: geofenceResult.threshold,
+          accuracy: effectiveAccuracy,
+        });
+      }
 
       const { dateStr } = getDhakaTime();
       const now = new Date();
@@ -619,17 +660,52 @@ function staffRoutes(collections, authHelpers, database) {
         });
       }
 
-      const locCheck = validateAttendanceLocation({ lat, lng, accuracy });
-      if (!locCheck.ok) {
-        return res.status(locCheck.status).json(locCheck.payload);
+      if (lat === undefined || lng === undefined || lat === null || lng === null) {
+        return res.status(400).json({
+          success: false,
+          message: "ডিভাইসের GPS অবস্থান (Latitude ও Longitude) প্রয়োজন। অনুগ্রহ করে ব্রাউজারের লোকেশন পারমিশন অন করুন।",
+        });
       }
 
-      const {
-        lat: effectiveLat,
-        lng: effectiveLng,
-        accuracy: effectiveAccuracy,
-        geofenceResult,
-      } = locCheck;
+      const effectiveLat = Number(lat);
+      const effectiveLng = Number(lng);
+      const effectiveAccuracy = Number.isFinite(Number(accuracy)) ? Math.round(Number(accuracy)) : 0;
+
+      if (
+        effectiveAccuracy > 0 &&
+        MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS &&
+        effectiveAccuracy > MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: `আপনার ডিভাইসের GPS সংকেত অত্যন্ত দুর্বল (Accuracy: ±${effectiveAccuracy} মিটার)। অনুগ্রহ করে খোলা স্থানে গিয়ে পুনরায় লোকেশন রিফ্রেশ করুন।`,
+          accuracy: effectiveAccuracy,
+        });
+      }
+
+      const geofenceResult = isWithinMadrasaGeofence(
+        effectiveLat,
+        effectiveLng,
+        MADRASA_LOCATION.RADIUS_METERS,
+        effectiveAccuracy
+      );
+
+      if (!geofenceResult.isValidCoords) {
+        return res.status(400).json({
+          success: false,
+          message: "অবৈধ GPS স্থানাঙ্ক শনাক্ত হয়েছে। অনুগ্রহ করে পুনরায় লোকেশন রিফ্রেশ করুন।",
+        });
+      }
+
+      if (!geofenceResult.isInside) {
+        return res.status(403).json({
+          success: false,
+          message: `হাজিরা দিতে আপনাকে অবশ্যই মাদরাসা প্রাঙ্গণে (${geofenceResult.threshold} মিটারের মধ্যে) থাকতে হবে। আপনার বর্তমান দূরত্ব: ${geofenceResult.distance} মিটার।`,
+          distance: geofenceResult.distance,
+          threshold: geofenceResult.threshold,
+          accuracy: effectiveAccuracy,
+        });
+      }
 
       const { dateStr } = getDhakaTime();
       const now = new Date();
@@ -792,7 +868,6 @@ function staffRoutes(collections, authHelpers, database) {
         },
         attendance: attendance || null,
         shiftPhase,
-        madrasaLocation: MADRASA_LOCATION,
         rules: STAFF_ATTENDANCE_RULES,
       });
     } catch (error) {
@@ -943,7 +1018,7 @@ function staffRoutes(collections, authHelpers, database) {
 
       const staffList = rawStaff.map((s, index) => {
         const idStr = s._id ? s._id.toString() : "staff-" + (index + 1);
-        const fallbackStaffId = "ID NO-AIM ST-" + String(index + 1).padStart(3, "0");
+        const fallbackStaffId = `ID NO-${institutionConfig.name.short} ST-${String(index + 1).padStart(3, "0")}`;
 
         return {
           _id: idStr,
@@ -1003,7 +1078,7 @@ function staffRoutes(collections, authHelpers, database) {
 
       const count = await staffCollection.countDocuments();
       const staffId =
-        body.staffId || `ID NO-AIM ST-${String(count + 1).padStart(3, "0")}`;
+        body.staffId || `ID NO-${institutionConfig.name.short} ST-${String(count + 1).padStart(3, "0")}`;
 
       const newDoc = {
         fullName: body.fullName.trim(),
@@ -1154,14 +1229,17 @@ function staffRoutes(collections, authHelpers, database) {
 
       // Monthly Summary
       if (monthParam) {
-        const logs = await staffAttendanceCollection
-          .find({ date: { $regex: `^${monthParam}` } })
-          .toArray();
+        const [logs, offDaysMap] = await Promise.all([
+          staffAttendanceCollection
+            .find({ date: { $regex: `^${monthParam}` } })
+            .toArray(),
+          getOffDaysMapForMonth(offDaysCollection, monthParam),
+        ]);
 
         const distinctDates = Array.from(
-          new Set(logs.map((l) => l.date)),
+          new Set(logs.map((l) => l.date).filter((d) => !offDaysMap.has(d))),
         ).sort();
-        const totalWorkingDays = distinctDates.length || 1;
+        const totalWorkingDays = distinctDates.length || 0;
 
         const logsByStaffId = new Map();
         logs.forEach((l) => {
@@ -1201,6 +1279,7 @@ function staffRoutes(collections, authHelpers, database) {
             lateDays,
             earlyExitDays,
             absentDays,
+            offDaysCount: offDaysMap.size,
             attendanceRate,
             lateComments: staffLogs
               .filter((l) => l.checkInComment)
@@ -1216,19 +1295,23 @@ function staffRoutes(collections, authHelpers, database) {
           month: monthParam,
           totalStaff: totalStaffCount,
           totalWorkingDays,
+          offDaysCount: offDaysMap.size,
           summary,
           staffSummary: summary,
         });
       }
 
       // Daily Attendance
-      const attendanceLogs = await staffAttendanceCollection
-        .find({ date: targetDate })
-        .toArray();
+      const [attendanceLogs, instOffDay] = await Promise.all([
+        staffAttendanceCollection.find({ date: targetDate }).toArray(),
+        getOffDayForDate(offDaysCollection, targetDate),
+      ]);
 
+      const isOffDay = Boolean(instOffDay);
       const presentStaff = attendanceLogs.filter((log) => !!log.checkInTime);
       const presentCount = presentStaff.length;
-      const absentCount = Math.max(0, totalStaffCount - presentCount);
+      const absentCount = isOffDay ? 0 : Math.max(0, totalStaffCount - presentCount);
+      const offDayCount = isOffDay ? Math.max(0, totalStaffCount - presentCount) : 0;
       const onTimeCount = attendanceLogs.filter(
         (log) => log.checkInStatus === "On Time",
       ).length;
@@ -1247,6 +1330,12 @@ function staffRoutes(collections, authHelpers, database) {
         const attendance =
           attendanceMap.get(staff.staffId) ||
           (staff.email ? attendanceMap.get(staff.email.toLowerCase()) : null);
+        const hasCheckedIn = !!attendance?.checkInTime;
+        const resolvedStatus = hasCheckedIn
+          ? attendance.checkInStatus || "On Time"
+          : isOffDay
+            ? "Off Day"
+            : "Absent";
 
         return {
           staffId: staff.staffId,
@@ -1257,9 +1346,18 @@ function staffRoutes(collections, authHelpers, database) {
           email: staff.email,
           profileImage: staff.profileImage,
           date: targetDate,
-          hasCheckedIn: !!attendance?.checkInTime,
+          isOffDay,
+          offDayTitle: instOffDay?.title || null,
+          attendanceStatus: hasCheckedIn
+            ? resolvedStatus === "Late"
+              ? "LATE"
+              : "PRESENT"
+            : isOffDay
+              ? "OFF_DAY"
+              : "ABSENT",
+          hasCheckedIn,
           checkInTime: attendance?.checkInTime || null,
-          checkInStatus: attendance?.checkInStatus || "Absent",
+          checkInStatus: resolvedStatus,
           checkInComment: attendance?.checkInComment || null,
           hasCheckedOut: !!attendance?.checkOutTime,
           checkOutTime: attendance?.checkOutTime || null,
@@ -1284,25 +1382,30 @@ function staffRoutes(collections, authHelpers, database) {
       if (statusFilter === "present") {
         filteredList = filteredList.filter((s) => s.hasCheckedIn);
       } else if (statusFilter === "absent") {
-        filteredList = filteredList.filter((s) => !s.hasCheckedIn);
+        filteredList = filteredList.filter((s) => s.attendanceStatus === "ABSENT");
       } else if (statusFilter === "onTime") {
         filteredList = filteredList.filter(
           (s) => s.checkInStatus === "On Time",
         );
       } else if (statusFilter === "late") {
         filteredList = filteredList.filter((s) => s.checkInStatus === "Late");
+      } else if (statusFilter === "offDay") {
+        filteredList = filteredList.filter((s) => s.attendanceStatus === "OFF_DAY");
       }
 
       res.status(200).json({
         success: true,
         date: targetDate,
         isToday: targetDate === todayStr,
+        isOffDay,
+        offDayInfo: instOffDay || null,
         metrics: {
           totalStaff: totalStaffCount,
           presentToday: presentCount,
           absentToday: absentCount,
           onTimeToday: onTimeCount,
           lateToday: lateCount,
+          offDayToday: offDayCount,
         },
         attendanceList: filteredList,
       });

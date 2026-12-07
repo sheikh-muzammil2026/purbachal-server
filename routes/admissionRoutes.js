@@ -1,5 +1,10 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
+const institutionConfig = require("../config/institutionConfig");
+const {
+  cleanString,
+  stripDangerousFields,
+} = require("../utils/validationHelpers");
 
 function admissionRoutes(collections, helpers) {
   const router = express.Router();
@@ -18,20 +23,33 @@ function admissionRoutes(collections, helpers) {
    */
   router.post("/api/admissions", async (req, res) => {
     try {
-      const newApplication = req.body;
+      const sanitized = stripDangerousFields(req.body, [
+        "studentId",
+        "status",
+        "createdAt",
+      ]);
 
-      if (newApplication.sessionYear) {
-        newApplication.sessionYear = sanitizeYear(
-          newApplication.sessionYear,
-          "২০২৬",
-        );
+      const nameBn = cleanString(sanitized.studentNameBangla);
+      const nameEn = cleanString(sanitized.studentNameEnglish);
+      if (!nameBn && !nameEn) {
+        return res.status(400).json({
+          success: false,
+          message: "শিক্ষার্থীর নাম (বাংলা বা ইংরেজি) প্রদান করা আবশ্যক।",
+        });
       }
 
-      newApplication.studentId = "Pending"; // প্রারম্ভিক অবস্থায় Pending থাকবে
-      newApplication.status = "Pending";
-      newApplication.createdAt = new Date();
+      sanitized.studentNameBangla = nameBn;
+      sanitized.studentNameEnglish = nameEn;
+      sanitized.sessionYear = sanitizeYear(
+        sanitized.sessionYear,
+        institutionConfig.academics.currentSessionBn
+      );
+      sanitized.studentId = "Pending";
+      sanitized.status = "Pending";
+      sanitized.createdAt = new Date();
+      sanitized.updatedAt = new Date();
 
-      const result = await admissionCollection.insertOne(newApplication);
+      const result = await admissionCollection.insertOne(sanitized);
 
       res.status(201).json({
         success: true,
@@ -73,7 +91,15 @@ function admissionRoutes(collections, helpers) {
   router.patch("/api/admissions/:id", async (req, res) => {
     try {
       const id = req.params.id;
-      const { status } = req.body;
+      const status = cleanString(req.body?.status);
+
+      const allowedStatuses = ["Pending", "Approved", "Rejected"];
+      if (!allowedStatuses.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: "অকার্যকর স্ট্যাটাস মান (Pending, Approved বা Rejected হতে হবে)।",
+        });
+      }
 
       if (!ObjectId.isValid(id)) {
         return res

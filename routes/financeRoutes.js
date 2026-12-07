@@ -1,8 +1,12 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
+const { requireAdmin } = require("../middleware/authMiddleware");
+const institutionConfig = require("../config/institutionConfig");
 
-function financeRoutes(collections) {
+function financeRoutes(collections, authHelpers = {}) {
   const router = express.Router();
+  const { getAuthUser, isAdminUser } = authHelpers;
+  const adminOnly = requireAdmin(getAuthUser || (async () => null));
   const {
     fundsCollection,
     financeIncomesCollection,
@@ -12,10 +16,11 @@ function financeRoutes(collections) {
   } = collections;
 
   // প্রাথমিক ফান্ড ও প্রারম্ভিক ব্যালেন্স কনফিগারেশন (কার্যকরী তারিখ: ২০২৬-১০-০১)
+  const orgNameEn = institutionConfig.name.en;
   const INITIAL_FUNDS = [
     {
       fundKey: "general_fund",
-      name: "As-Salam Ideal Madrasah",
+      name: orgNameEn,
       nameBn: "জেনারেল ব্যাংক হিসাব-১৫",
       accountNumber: "19071310000015",
       openingBalance: 25069.02,
@@ -26,7 +31,7 @@ function financeRoutes(collections) {
     },
     {
       fundKey: "future_fund",
-      name: "As-Salam Ideal Madrasah(Future Fund)",
+      name: `${orgNameEn}(Future Fund)`,
       nameBn: "ফিউচার ফান্ড ব্যাংক হিসাব-৬৭৩",
       accountNumber: "19071213000673",
       openingBalance: 38220.52,
@@ -37,7 +42,7 @@ function financeRoutes(collections) {
     },
     {
       fundKey: "donation_fund",
-      name: "As-Salam Ideal Madrasah(Donation Fund)",
+      name: `${orgNameEn}(Donation Fund)`,
       nameBn: "ডোনেশন ফান্ড ব্যাংক হিসাব-৬৭৪",
       accountNumber: "19071210000674",
       openingBalance: 202892.51,
@@ -48,7 +53,7 @@ function financeRoutes(collections) {
     },
     {
       fundKey: "zakath_fund",
-      name: "As-Salam Ideal Madrasah(Zakath Fund)",
+      name: `${orgNameEn}(Zakath Fund)`,
       nameBn: "যাকাত ফান্ড ব্যাংক হিসাব-৬৭৫",
       accountNumber: "19071210000675",
       openingBalance: 9371.1,
@@ -59,7 +64,7 @@ function financeRoutes(collections) {
     },
     {
       fundKey: "yeatim_fund",
-      name: "As-Salam Ideal Madrasah(Yeatim Fund)",
+      name: `${orgNameEn}(Yeatim Fund)`,
       nameBn: "এয়াতিম ফান্ড ব্যাংক হিসাব-৮০৪",
       accountNumber: "19071210000804",
       openingBalance: 169479.47,
@@ -253,15 +258,7 @@ function financeRoutes(collections) {
   };
 
   // সার্ভার স্টার্টআপে স্বয়ংক্রিয়ভাবে ফান্ড ও ইনডেক্স নিশ্চিত করা
-  // সার্ভার স্টার্টআপে স্বয়ংক্রিয়ভাবে ফান্ড ও ইনডেক্স নিশ্চিত করা (যদি DB কানেক্টেড থাকে)
-  try {
-    const { getDatabase } = require("../config/db");
-    if (getDatabase()) {
-      initializeFinanceFundsAndIndexes().catch((err) =>
-        console.error("Finance funds initialization error:", err)
-      );
-    }
-  } catch (_) {}
+  initializeFinanceFundsAndIndexes();
 
   /**
    * ০.১. প্রাথমিক ফান্ড ও প্রারম্ভিক ব্যালেন্স সিড করার API (Idempotent)
@@ -1240,10 +1237,10 @@ function financeRoutes(collections) {
   });
 
   /**
-   * ৪.৫. ট্রানজেকশন অনুমোদন করার API
+   * ৪.৫. ট্রানজেকশন অনুমোদন করার API (শুধুমাত্র অ্যাডমিন)
    * Endpoint: PUT /api/finance/approve
    */
-  router.put("/api/finance/approve", async (req, res) => {
+  router.put("/api/finance/approve", adminOnly, async (req, res) => {
     try {
       const { id, type } = req.body;
       if (!id || !type) {
@@ -1287,10 +1284,10 @@ function financeRoutes(collections) {
   });
 
   /**
-   * ৪.৬ ট্রানজেকশন ডিলিট করার API
+   * ৪.৬ ট্রানজেকশন ডিলিট করার API (শুধুমাত্র অ্যাডমিন)
    * Endpoint: DELETE /api/finance/delete
    */
-  router.delete("/api/finance/delete", async (req, res) => {
+  router.delete("/api/finance/delete", adminOnly, async (req, res) => {
     try {
       const { id, type } = req.body;
       if (!id || !type) {
@@ -1342,6 +1339,26 @@ function financeRoutes(collections) {
         return res
           .status(400)
           .json({ success: false, message: "অকার্যকর আইডি।" });
+      }
+
+      const existingIncome = await financeIncomesCollection.findOne({
+        _id: new ObjectId(id),
+      });
+      if (!existingIncome) {
+        return res
+          .status(404)
+          .json({ success: false, message: "আয়ের তথ্য পাওয়া যায়নি।" });
+      }
+
+      if (existingIncome.status === "pending") {
+        const authUser = getAuthUser ? await getAuthUser(req) : null;
+        if (!isAdminUser || !isAdminUser(authUser)) {
+          return res.status(403).json({
+            success: false,
+            message:
+              "পেন্ডিং ভাউচার/রসিদ এডিট করার অনুমতি শুধুমাত্র অ্যাডমিনদের রয়েছে।",
+          });
+        }
       }
 
       const {
@@ -1435,6 +1452,26 @@ function financeRoutes(collections) {
         return res
           .status(400)
           .json({ success: false, message: "অকার্যকর আইডি।" });
+      }
+
+      const existingExpense = await financeExpensesCollection.findOne({
+        _id: new ObjectId(id),
+      });
+      if (!existingExpense) {
+        return res
+          .status(404)
+          .json({ success: false, message: "ব্যয়ের তথ্য পাওয়া যায়নি।" });
+      }
+
+      if (existingExpense.status === "pending") {
+        const authUser = getAuthUser ? await getAuthUser(req) : null;
+        if (!isAdminUser || !isAdminUser(authUser)) {
+          return res.status(403).json({
+            success: false,
+            message:
+              "পেন্ডিং ভাউচার এডিট করার অনুমতি শুধুমাত্র অ্যাডমিনদের রয়েছে।",
+          });
+        }
       }
 
       const {
@@ -1565,64 +1602,7 @@ function financeRoutes(collections) {
   });
 
   /**
-   * ৫.৩. ক্যাটাগরি আপডেট করার API
-   * Endpoint: PUT /api/finance/categories/:id
-   */
-  router.put("/api/finance/categories/:id", async (req, res) => {
-    try {
-      const { id } = req.params;
-      if (!ObjectId.isValid(id)) {
-        return res
-          .status(400)
-          .json({ success: false, message: "অকার্যকর আইডি।" });
-      }
-
-      const { name, presetFee } = req.body;
-      const trimmedName = typeof name === "string" ? name.trim() : "";
-      if (!trimmedName) {
-        return res
-          .status(400)
-          .json({ success: false, message: "খাতের নাম দেওয়া আবশ্যক।" });
-      }
-
-      const parsedFee = parseFloat(presetFee);
-      const updatedFields = {
-        name: trimmedName,
-        presetFee: Number.isFinite(parsedFee) && parsedFee >= 0 ? parsedFee : 0,
-        updatedAt: new Date(),
-      };
-
-      const objectId = new ObjectId(id);
-      const result = await financeCategoriesCollection.updateOne(
-        { _id: objectId },
-        { $set: updatedFields },
-      );
-      if (result.matchedCount === 0) {
-        return res
-          .status(404)
-          .json({ success: false, message: "খাতটি পাওয়া যায়নি।" });
-      }
-
-      const updatedCategory = await financeCategoriesCollection.findOne({
-        _id: objectId,
-      });
-
-      res.json({
-        success: true,
-        message: "খাত সফলভাবে আপডেট করা হয়েছে!",
-        data: updatedCategory,
-      });
-    } catch (error) {
-      console.error("Category update error:", error);
-      res.status(500).json({
-        success: false,
-        message: "সার্ভারে খাতটি আপডেট করতে সমস্যা হয়েছে।",
-      });
-    }
-  });
-
-  /**
-   * ৫.৪. ক্যাটাগরি ডিলিট করার API
+   * ৫.৩. ক্যাটাগরি ডিলিট করার API
    * Endpoint: DELETE /api/finance/categories/:id
    */
   router.delete("/api/finance/categories/:id", async (req, res) => {
@@ -1688,6 +1668,180 @@ function financeRoutes(collections) {
       res
         .status(500)
         .json({ success: false, message: "সার্ভারে সমস্যা হয়েছে।" });
+    }
+  });
+
+  /**
+   * ৭. সম্পূর্ণ মাসিক হিসাব-নিকাশ রিপোর্ট API (Server-Aggregated Ledger for MonthlyReport.jsx)
+   * Endpoint: GET /api/finance/monthly-report?month=YYYY-MM&accountNumber=all|...
+   */
+  router.get("/api/finance/monthly-report", async (req, res) => {
+    try {
+      const { month, accountNumber } = req.query;
+      const selectedAcc =
+        accountNumber && accountNumber !== "all"
+          ? String(accountNumber).trim()
+          : "all";
+      const targetMonth =
+        month && /^\d{4}-\d{2}$/.test(String(month).trim())
+          ? String(month).trim()
+          : new Date().toISOString().slice(0, 7);
+
+      const allFunds = await initializeFinanceFundsAndIndexes();
+      const targetFunds =
+        selectedAcc === "all"
+          ? allFunds
+          : allFunds.filter((f) => f.accountNumber === selectedAcc);
+
+      const baseMatch = { month: targetMonth, status: { $ne: "pending" } };
+      if (selectedAcc !== "all") baseMatch.accountNumber = selectedAcc;
+
+      const [incomes, expenses, incomeByHead, expenseByHead] =
+        await Promise.all([
+          financeIncomesCollection
+            .find(baseMatch)
+            .sort({ date: 1, createdAt: 1 })
+            .toArray(),
+          financeExpensesCollection
+            .find(baseMatch)
+            .sort({ date: 1, createdAt: 1 })
+            .toArray(),
+          financeIncomesCollection
+            .aggregate([
+              { $match: baseMatch },
+              { $unwind: "$items" },
+              {
+                $group: {
+                  _id: "$items.head",
+                  total: { $sum: "$items.amount" },
+                  count: { $sum: 1 },
+                },
+              },
+              { $sort: { total: -1 } },
+            ])
+            .toArray(),
+          financeExpensesCollection
+            .aggregate([
+              { $match: baseMatch },
+              { $unwind: "$items" },
+              {
+                $group: {
+                  _id: "$items.head",
+                  total: { $sum: "$items.amount" },
+                  count: { $sum: 1 },
+                },
+              },
+              { $sort: { total: -1 } },
+            ])
+            .toArray(),
+        ]);
+
+      const totalIncome = round2(
+        incomes.reduce((acc, i) => acc + (Number(i.totalIncome) || 0), 0)
+      );
+      const totalExpense = round2(
+        expenses.reduce((acc, e) => acc + (Number(e.totalExpense) || 0), 0)
+      );
+
+      // Compute rolling opening balance across target funds
+      let openingBalance = 0;
+      for (const fund of targetFunds) {
+        const anchorMonth = fund.openingMonth || "2026-10";
+        const seed = round2(fund.openingBalance);
+        if (targetMonth >= anchorMonth) {
+          let priorNet = 0;
+          if (targetMonth > anchorMonth) {
+            const [pInc, pExp] = await Promise.all([
+              financeIncomesCollection
+                .aggregate([
+                  {
+                    $match: {
+                      accountNumber: fund.accountNumber,
+                      status: { $ne: "pending" },
+                      month: { $gte: anchorMonth, $lt: targetMonth },
+                    },
+                  },
+                  { $group: { _id: null, total: { $sum: "$totalIncome" } } },
+                ])
+                .toArray(),
+              financeExpensesCollection
+                .aggregate([
+                  {
+                    $match: {
+                      accountNumber: fund.accountNumber,
+                      status: { $ne: "pending" },
+                      month: { $gte: anchorMonth, $lt: targetMonth },
+                    },
+                  },
+                  { $group: { _id: null, total: { $sum: "$totalExpense" } } },
+                ])
+                .toArray(),
+            ]);
+            priorNet = round2((pInc[0]?.total || 0) - (pExp[0]?.total || 0));
+          }
+          openingBalance = round2(openingBalance + seed + priorNet);
+        } else {
+          const [pInc, pExp] = await Promise.all([
+            financeIncomesCollection
+              .aggregate([
+                {
+                  $match: {
+                    accountNumber: fund.accountNumber,
+                    status: { $ne: "pending" },
+                    month: { $lt: targetMonth },
+                  },
+                },
+                { $group: { _id: null, total: { $sum: "$totalIncome" } } },
+              ])
+              .toArray(),
+            financeExpensesCollection
+              .aggregate([
+                {
+                  $match: {
+                    accountNumber: fund.accountNumber,
+                    status: { $ne: "pending" },
+                    month: { $lt: targetMonth },
+                  },
+                },
+                { $group: { _id: null, total: { $sum: "$totalExpense" } } },
+              ])
+              .toArray(),
+          ]);
+          openingBalance = round2(
+            openingBalance + (pInc[0]?.total || 0) - (pExp[0]?.total || 0)
+          );
+        }
+      }
+
+      const usableFund = round2(openingBalance + totalIncome);
+      const closingBalance = round2(usableFund - totalExpense);
+
+      res.status(200).json({
+        success: true,
+        data: {
+          month: targetMonth,
+          accountNumber: selectedAcc,
+          openingBalance,
+          totalIncome,
+          usableFund,
+          totalExpense,
+          closingBalance,
+          incomeCount: incomes.length,
+          expenseCount: expenses.length,
+          incomeByHead,
+          expenseByHead,
+          incomes,
+          expenses,
+          funds: allFunds,
+        },
+      });
+    } catch (error) {
+      console.error("Finance Monthly Report API Error:", error);
+      res.status(500).json({
+        success: false,
+        message: "মাসিক হিসাব রিপোর্ট প্রস্তুত করতে সমস্যা হয়েছে।",
+        error: error.message,
+      });
     }
   });
 

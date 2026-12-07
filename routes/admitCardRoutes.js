@@ -1,5 +1,6 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
+const institutionConfig = require("../config/institutionConfig");
 
 function admitCardRoutes(collections, helpers) {
   const router = express.Router();
@@ -105,7 +106,7 @@ function admitCardRoutes(collections, helpers) {
       if (!admitCardSettings) {
         admitCardSettings = {
           type: "admit_card_settings",
-          examCenter: "আস সালাম আইডিয়াল মাদরাসা (এইম) পুর্বাচল",
+          examCenter: `${institutionConfig.name.bn}, ${institutionConfig.address.shortBn}`,
           instructions: [
             "পরীক্ষা শুরু হওয়ার ২০ মিনিট পূর্বে পরীক্ষা কক্ষে প্রবেশ করে নিজ আসনে বসতে হবে",
             "এডমিট কার্ড, আইডি কার্ড সাথে নিয়ে আসতে হবে",
@@ -301,7 +302,7 @@ function admitCardRoutes(collections, helpers) {
       if (!admitCardSettings) {
         admitCardSettings = {
           type: "admit_card_settings",
-          examCenter: "আস সালাম আইডিয়াল মাদরাসা (এইম) পুর্বাচল",
+          examCenter: `${institutionConfig.name.bn}, ${institutionConfig.address.shortBn}`,
           instructions: [
             "পরীক্ষা শুরু হওয়ার ২০ মিনিট পূর্বে পরীক্ষা কক্ষে প্রবেশ করে নিজ আসনে বসতে হবে",
             "এডমিট কার্ড, আইডি কার্ড সাথে নিয়ে আসতে হবে",
@@ -398,11 +399,11 @@ function admitCardRoutes(collections, helpers) {
         upazila:
           student.currentAddress?.thana ||
           student.permanentAddress?.thana ||
-          "হবিগঞ্জ সদর",
+          institutionConfig.address.campusAddressBn,
         district:
           student.currentAddress?.district ||
           student.permanentAddress?.district ||
-          "হবিগঞ্জ",
+          institutionConfig.address.shortBn,
         hallNo:
           seatPlan?.room ||
           seatPlan?.building ||

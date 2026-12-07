@@ -1,25 +1,32 @@
 const express = require("express");
+const { requireRolesOrPermissions } = require("../middleware/authMiddleware");
+const { cleanString } = require("../utils/validationHelpers");
 
 function routineRoutes(collections, helpers) {
-  let app, actualCollections;
+  let app, actualCollections, authHelpers;
   if (collections && typeof collections.use === "function") {
     app = collections;
     actualCollections = helpers;
+    authHelpers = {};
   } else {
     actualCollections = collections;
+    authHelpers = helpers || {};
   }
 
   const router = express.Router();
   const { routinesCollection } = actualCollections;
+  const academicWriteGuard = requireRolesOrPermissions(
+    authHelpers.getAuthUser || (async () => null),
+    { roles: ["teacher"], permissions: ["manage_academics", "manage_teachers"] }
+  );
 
   /**
    * রুটিন সেভ ও আপডেট করার API
    * Endpoint: POST /api/admin/routine
    */
-  router.post("/api/admin/routine", async (req, res) => {
+  router.post("/api/admin/routine", academicWriteGuard, async (req, res) => {
     try {
       const {
-        examTitle,
         hijriYear,
         gregorianYear,
         note,
@@ -28,6 +35,7 @@ function routineRoutes(collections, helpers) {
         division,
         academyType,
       } = req.body;
+      const examTitle = cleanString(req.body?.examTitle);
 
       // ১. ভ্যালিডেশন চেক
       if (

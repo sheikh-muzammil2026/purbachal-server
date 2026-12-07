@@ -1,38 +1,27 @@
-function parseFiniteNumber(value, fallback) {
-  if (value === undefined || value === null || String(value).trim() === "") {
-    return fallback;
-  }
-  const parsed = parseFloat(String(value).trim());
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
+const institutionConfig = require("../config/institutionConfig");
 
-// Fixed Geofence Configuration for Madrasa premises
-// As-Salam Ideal Madrasah (AIM) Purbachal Campus
+// Fixed Geofence Configuration for Madrasa premises (driven by institutionConfig)
 const MADRASA_LOCATION = {
-  LATITUDE: parseFiniteNumber(process.env.MADRASA_LAT, 23.860061),
-  LONGITUDE: parseFiniteNumber(process.env.MADRASA_LNG, 90.546755),
-  RADIUS_METERS: parseFiniteNumber(process.env.MADRASA_RADIUS, 15),
-  MAX_ALLOWED_ACCURACY_METERS: parseFiniteNumber(
-    process.env.MADRASA_MAX_ALLOWED_ACCURACY,
-    500,
-  ),
-  ACCURACY_TOLERANCE_METERS: parseFiniteNumber(
-    process.env.MADRASA_ACCURACY_TOLERANCE,
-    50,
-  ),
-  NAME: "আস সালাম আইডিয়াল মাদরাসা (এইম) পুর্বাচল ক্যাম্পাস",
-  ADDRESS: "কাজিরবাগ (পুর্বাচল সংলগ্ন), রূপগঞ্জ, নারায়ণগঞ্জ।",
+  LATITUDE: institutionConfig.campus.latitude,
+  LONGITUDE: institutionConfig.campus.longitude,
+  RADIUS_METERS: institutionConfig.campus.radiusMeters,
+  MAX_ALLOWED_ACCURACY_METERS: institutionConfig.campus.maxAllowedAccuracyMeters,
+  ACCURACY_TOLERANCE_METERS: institutionConfig.campus.accuracyToleranceMeters,
+  NAME: institutionConfig.campus.nameBn,
+  ADDRESS: institutionConfig.address.campusAddressBn,
 };
 
-// Attendance Schedule & Rules (Teachers)
-// Office Hours: Morning 8:00 AM to 1:10 PM (13:10)
+// Attendance Schedule & Rules (Non-Residential Teachers)
+// Office Hours: Sun-Thu 8:40 AM cutoff, Saturday 9:00 AM cutoff; Departure 12:30 PM
 const ATTENDANCE_RULES = {
   OFFICE_START_HOUR: 8,
-  OFFICE_START_MINUTE: 0,
+  OFFICE_START_MINUTE: 40,
   ON_TIME_CHECKIN_CUTOFF_HOUR: 8,
-  ON_TIME_CHECKIN_CUTOFF_MINUTE: 5, // <= 8:05 AM is 'On Time', > 8:05 AM is 'Late'
-  OFFICE_END_HOUR: 13,
-  OFFICE_END_MINUTE: 10, // >= 1:10 PM is 'On Time' departure, < 1:10 PM is 'Early'
+  ON_TIME_CHECKIN_CUTOFF_MINUTE: 40, // Sun-Thu: <= 8:40 AM is 'On Time', > 8:40 AM is 'Late'
+  SATURDAY_CHECKIN_CUTOFF_HOUR: 9,
+  SATURDAY_CHECKIN_CUTOFF_MINUTE: 0, // Saturday: <= 9:00 AM is 'On Time', > 9:00 AM is 'Late'
+  OFFICE_END_HOUR: 12,
+  OFFICE_END_MINUTE: 30, // >= 12:30 PM is 'On Time' departure, < 12:30 PM is 'Early'
 };
 
 // Staff Attendance Schedule & Rules (2 Terms Per Day)
@@ -63,10 +52,10 @@ function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
     typeof lon1 !== "number" ||
     typeof lat2 !== "number" ||
     typeof lon2 !== "number" ||
-    !Number.isFinite(lat1) ||
-    !Number.isFinite(lon1) ||
-    !Number.isFinite(lat2) ||
-    !Number.isFinite(lon2)
+    isNaN(lat1) ||
+    isNaN(lon1) ||
+    isNaN(lat2) ||
+    isNaN(lon2)
   ) {
     return Infinity;
   }
@@ -81,13 +70,9 @@ function calculateDistanceMeters(lat1, lon1, lat2, lon2) {
 
   const a =
     Math.sin(deltaPhi / 2) * Math.sin(deltaPhi / 2) +
-    Math.cos(phi1) *
-      Math.cos(phi2) *
-      Math.sin(deltaLambda / 2) *
-      Math.sin(deltaLambda / 2);
+    Math.cos(phi1) * Math.cos(phi2) * Math.sin(deltaLambda / 2) * Math.sin(deltaLambda / 2);
 
-  const clampedA = Math.min(1, Math.max(0, a));
-  const c = 2 * Math.atan2(Math.sqrt(clampedA), Math.sqrt(1 - clampedA));
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 
   return R * c;
 }
@@ -99,14 +84,10 @@ function isWithinMadrasaGeofence(
   userLat,
   userLng,
   customRadius = MADRASA_LOCATION.RADIUS_METERS,
-  accuracy = 0,
+  accuracy = 0
 ) {
   const latNum = Number(userLat);
   const lngNum = Number(userLng);
-  const radiusNum =
-    Number.isFinite(Number(customRadius)) && Number(customRadius) > 0
-      ? Number(customRadius)
-      : MADRASA_LOCATION.RADIUS_METERS;
 
   if (
     !Number.isFinite(latNum) ||
@@ -121,133 +102,95 @@ function isWithinMadrasaGeofence(
       isInside: false,
       isValidCoords: false,
       distance: Infinity,
-      threshold: radiusNum,
-      effectiveThreshold: radiusNum,
+      threshold: customRadius,
       accuracy: Number(accuracy) || 0,
       reason: "INVALID_COORDINATES",
     };
   }
 
-  const accNum =
-    Number.isFinite(Number(accuracy)) && Number(accuracy) > 0
-      ? Math.round(Number(accuracy))
-      : 0;
+  const accNum = Number.isFinite(Number(accuracy)) && Number(accuracy) > 0 ? Math.round(Number(accuracy)) : 0;
   const distance = calculateDistanceMeters(
     latNum,
     lngNum,
     MADRASA_LOCATION.LATITUDE,
-    MADRASA_LOCATION.LONGITUDE,
+    MADRASA_LOCATION.LONGITUDE
   );
 
-  // Allow indoor GPS drift up to ACCURACY_TOLERANCE_METERS (50m) if accuracy is reported
-  const tolerance = Math.min(
-    accNum,
-    MADRASA_LOCATION.ACCURACY_TOLERANCE_METERS || 50,
-  );
-  const roundedDistance = Math.round(distance);
-  const effectiveThreshold = Math.round(radiusNum + tolerance);
+  // Allow minor GPS jitter up to ACCURACY_TOLERANCE_METERS (50m) if accuracy is reported
+  const tolerance = Math.min(accNum, MADRASA_LOCATION.ACCURACY_TOLERANCE_METERS || 50);
+  const effectiveThreshold = customRadius + tolerance;
 
   return {
-    isInside: roundedDistance <= effectiveThreshold,
+    isInside: distance <= effectiveThreshold,
     isValidCoords: true,
-    distance: roundedDistance,
-    threshold: radiusNum,
-    effectiveThreshold,
+    distance: Math.round(distance),
+    threshold: customRadius,
+    effectiveThreshold: Math.round(effectiveThreshold),
     accuracy: accNum,
   };
 }
 
 /**
- * Centralized server-side location & geofence payload validator
- * Used by both Teacher and Staff check-in / check-out endpoints
+ * Validates a YYYY-MM-DD date string strictly
  */
-function validateAttendanceLocation({ lat, lng, accuracy } = {}) {
-  if (
-    lat === undefined ||
-    lng === undefined ||
-    lat === null ||
-    lng === null ||
-    String(lat).trim() === "" ||
-    String(lng).trim() === ""
-  ) {
-    return {
-      ok: false,
-      status: 400,
-      payload: {
-        success: false,
-        message:
-          "ডিভাইসের GPS অবস্থান (Latitude ও Longitude) প্রয়োজন। অনুগ্রহ করে ব্রাউজারের লোকেশন পারমিশন অন করুন।",
-      },
-    };
+function isValidDateStr(dateStr) {
+  if (typeof dateStr !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+    return false;
   }
-
-  const effectiveLat = Number(lat);
-  const effectiveLng = Number(lng);
-  const effectiveAccuracy =
-    Number.isFinite(Number(accuracy)) && Number(accuracy) > 0
-      ? Math.round(Number(accuracy))
-      : 0;
-
-  if (
-    effectiveAccuracy > 0 &&
-    MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS &&
-    effectiveAccuracy > MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS
-  ) {
-    return {
-      ok: false,
-      status: 400,
-      payload: {
-        success: false,
-        message: `আপনার ডিভাইসের GPS সংকেত অত্যন্ত দুর্বল (Accuracy: ±${effectiveAccuracy} মিটার)। অনুগ্রহ করে খোলা স্থানে গিয়ে পুনরায় লোকেশন রিফ্রেশ করুন।`,
-        accuracy: effectiveAccuracy,
-        maxAllowedAccuracy: MADRASA_LOCATION.MAX_ALLOWED_ACCURACY_METERS,
-      },
-    };
-  }
-
-  const geofenceResult = isWithinMadrasaGeofence(
-    effectiveLat,
-    effectiveLng,
-    MADRASA_LOCATION.RADIUS_METERS,
-    effectiveAccuracy,
+  const [y, m, d] = dateStr.split("-").map(Number);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const check = new Date(Date.UTC(y, m - 1, d));
+  return (
+    check.getUTCFullYear() === y &&
+    check.getUTCMonth() === m - 1 &&
+    check.getUTCDate() === d
   );
+}
 
-  if (!geofenceResult.isValidCoords) {
-    return {
-      ok: false,
-      status: 400,
-      payload: {
-        success: false,
-        message:
-          "অবৈধ GPS স্থানাঙ্ক শনাক্ত হয়েছে। অনুগ্রহ করে পুনরায় লোকেশন রিফ্রেশ করুন।",
-      },
-    };
+/**
+ * Returns day of week (0=Sunday .. 5=Friday, 6=Saturday) from YYYY-MM-DD
+ */
+function getDayOfWeekFromDateStr(dateStr) {
+  if (!isValidDateStr(dateStr)) return -1;
+  const [y, m, d] = dateStr.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+}
+
+/**
+ * Adds (or subtracts) days to a YYYY-MM-DD date string safely in UTC
+ */
+function addDaysToDateStr(dateStr, deltaDays) {
+  const [y, m, d] = dateStr.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  const yy = dt.getUTCFullYear();
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getUTCDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
+
+/**
+ * Expands an inclusive [startDate, endDate] range into sorted YYYY-MM-DD strings
+ */
+function expandDateRange(startDate, endDate) {
+  if (!isValidDateStr(startDate)) return [];
+  const effectiveEnd = endDate && isValidDateStr(endDate) ? endDate : startDate;
+  if (effectiveEnd < startDate) return [];
+
+  const dates = [];
+  let cursor = startDate;
+  const MAX_DAYS = 366;
+  while (cursor <= effectiveEnd && dates.length < MAX_DAYS) {
+    dates.push(cursor);
+    cursor = addDaysToDateStr(cursor, 1);
   }
+  return dates;
+}
 
-  if (!geofenceResult.isInside) {
-    const accuracyNote =
-      effectiveAccuracy > 0 ? ` (GPS ±${effectiveAccuracy} মিটার)` : "";
-    return {
-      ok: false,
-      status: 403,
-      payload: {
-        success: false,
-        message: `হাজিরা দিতে আপনাকে অবশ্যই মাদরাসা প্রাঙ্গণে (${geofenceResult.threshold} মিটারের মধ্যে) থাকতে হবে। আপনার বর্তমান দূরত্ব: ${geofenceResult.distance} মিটার${accuracyNote}।`,
-        distance: geofenceResult.distance,
-        threshold: geofenceResult.threshold,
-        effectiveThreshold: geofenceResult.effectiveThreshold,
-        accuracy: effectiveAccuracy,
-      },
-    };
-  }
-
-  return {
-    ok: true,
-    lat: effectiveLat,
-    lng: effectiveLng,
-    accuracy: effectiveAccuracy,
-    geofenceResult,
-  };
+/**
+ * Number of days in a given year & 1-based month
+ */
+function getDaysInMonth(year, month1Based) {
+  return new Date(Date.UTC(Number(year), Number(month1Based), 0)).getUTCDate();
 }
 
 /**
@@ -265,6 +208,7 @@ function getDhakaTime(date = new Date()) {
     minute: "2-digit",
     second: "2-digit",
     hour12: false,
+    hourCycle: "h23",
   });
 
   const parts = formatter.formatToParts(dateObj);
@@ -276,15 +220,23 @@ function getDhakaTime(date = new Date()) {
   const year = map.year;
   const month = map.month;
   const day = map.day;
-  const hour = parseInt(map.hour, 10);
+  const rawHour = parseInt(map.hour, 10);
+  const hour = rawHour === 24 ? 0 : rawHour;
   const minute = parseInt(map.minute, 10);
   const second = parseInt(map.second, 10);
 
   const dateStr = `${year}-${month}-${day}`;
   const minutesSinceMidnight = hour * 60 + minute;
+  const dayOfWeek = getDayOfWeekFromDateStr(dateStr); // 0=Sun..5=Fri, 6=Sat
 
   return {
+    year: parseInt(year, 10),
+    month: parseInt(month, 10),
+    day: parseInt(day, 10),
     dateStr,
+    dayOfWeek,
+    isFriday: dayOfWeek === 5,
+    isSaturday: dayOfWeek === 6,
     hour,
     minute,
     second,
@@ -296,15 +248,86 @@ function getDhakaTime(date = new Date()) {
 }
 
 /**
- * Evaluates arrival check-in status (Teacher)
+ * Returns whether category uses 3-shift schedule (residential / hifz)
+ */
+function isMultiShiftCategory(category) {
+  return category === "residential" || category === "hifz";
+}
+
+/**
+ * Returns whether a given YYYY-MM-DD date is a weekly non-working day for the category.
+ * Non-residential ('regular') teachers have Friday off.
+ * Residential & Hifz teachers work 2 terms on Friday (Morning & Evening).
+ */
+function isWeeklyOffDay(category, dateStr) {
+  const dow = getDayOfWeekFromDateStr(dateStr);
+  if (dow === 5 && !isMultiShiftCategory(category)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns disabled shift IDs for a given date/category.
+ * On Fridays, both Residential and Hifz teachers skip Term 2 ('shift2').
+ */
+function getDisabledShiftsForDate(category, dateOrDateStr = new Date()) {
+  if (!isMultiShiftCategory(category)) return [];
+  const dow =
+    typeof dateOrDateStr === "string"
+      ? getDayOfWeekFromDateStr(dateOrDateStr)
+      : getDhakaTime(dateOrDateStr).dayOfWeek;
+  if (dow === 5) {
+    return ["shift2"];
+  }
+  return [];
+}
+
+/**
+ * Returns active shift IDs for a given date/category.
+ */
+function getActiveShiftIdsForDate(category, dateOrDateStr = new Date()) {
+  if (!isMultiShiftCategory(category)) return [];
+  const disabled = getDisabledShiftsForDate(category, dateOrDateStr);
+  return ["shift1", "shift2", "shift3"].filter((id) => !disabled.includes(id));
+}
+
+/**
+ * Resolves effective check-in cutoff time for non-residential teachers.
+ * Saturday: 09:00 AM; Sun-Thu: 08:40 AM
+ */
+function getNonResidentialCheckInCutoff(dateOrDateStr = new Date()) {
+  const dow =
+    typeof dateOrDateStr === "string"
+      ? getDayOfWeekFromDateStr(dateOrDateStr)
+      : getDhakaTime(dateOrDateStr).dayOfWeek;
+  const isSaturday = dow === 6;
+  const hour = isSaturday
+    ? ATTENDANCE_RULES.SATURDAY_CHECKIN_CUTOFF_HOUR
+    : ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_HOUR;
+  const minute = isSaturday
+    ? ATTENDANCE_RULES.SATURDAY_CHECKIN_CUTOFF_MINUTE
+    : ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_MINUTE;
+  const cutoffMinutes = hour * 60 + minute;
+  return {
+    hour,
+    minute,
+    cutoffMinutes,
+    isSaturday,
+    labelEn: isSaturday ? "09:00 AM" : "08:40 AM",
+    labelBn: isSaturday ? "সকাল ০৯:০০ টা" : "সকাল ০৮:৪০ টা",
+  };
+}
+
+/**
+ * Evaluates arrival check-in status (Non-Residential Teacher)
+ * Saturday: <= 09:00 AM is 'On Time', > 09:00 AM is 'Late'
+ * Sun-Thu:  <= 08:40 AM is 'On Time', > 08:40 AM is 'Late'
  */
 function evaluateCheckInStatus(date = new Date()) {
-  const { minutesSinceMidnight } = getDhakaTime(date);
-  const cutoffMinutes =
-    ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_HOUR * 60 +
-    ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_MINUTE;
-
-  return minutesSinceMidnight <= cutoffMinutes ? "On Time" : "Late";
+  const dhaka = getDhakaTime(date);
+  const { cutoffMinutes } = getNonResidentialCheckInCutoff(dhaka.dateStr);
+  return dhaka.minutesSinceMidnight <= cutoffMinutes ? "On Time" : "Late";
 }
 
 /**
@@ -313,7 +336,8 @@ function evaluateCheckInStatus(date = new Date()) {
 function evaluateCheckOutStatus(date = new Date()) {
   const { minutesSinceMidnight } = getDhakaTime(date);
   const cutoffMinutes =
-    ATTENDANCE_RULES.OFFICE_END_HOUR * 60 + ATTENDANCE_RULES.OFFICE_END_MINUTE;
+    ATTENDANCE_RULES.OFFICE_END_HOUR * 60 +
+    ATTENDANCE_RULES.OFFICE_END_MINUTE;
 
   return minutesSinceMidnight >= cutoffMinutes ? "On Time" : "Early";
 }
@@ -371,8 +395,7 @@ function getStaffShiftPhase(date = new Date()) {
   return {
     currentTime: formattedTime,
     isTerm1OnTime: minutesSinceMidnight <= t1Cutoff,
-    isTerm2Open:
-      minutesSinceMidnight >= t2Start && minutesSinceMidnight <= t2End,
+    isTerm2Open: minutesSinceMidnight >= t2Start && minutesSinceMidnight <= t2End,
     isTerm2Early: minutesSinceMidnight < t2Start,
     isTerm2Overtime: minutesSinceMidnight > t2End,
     term1CutoffTime: "05:30 AM",
@@ -404,13 +427,13 @@ const RESIDENTIAL_ATTENDANCE_RULES = {
     checkInStartHour: 7,
     checkInStartMinute: 15,
     checkInCutoffHour: 8,
-    checkInCutoffMinute: 5, // Cutoff 8:05 AM (Late after 8:05 AM)
-    checkInWindowLabel: "সকাল ০৮:০৫ এর পূর্বে",
-    checkOutStartHour: 13,
-    checkOutStartMinute: 10,
-    checkOutEndHour: 13,
-    checkOutEndMinute: 30, // Early before 1:10 PM
-    checkOutWindowLabel: "দুপুর ০১:১০ টা",
+    checkInCutoffMinute: 40, // Cutoff 8:45 AM (Late after 8:45 AM)
+    checkInWindowLabel: "সকাল ০৮:৪০ এর পূর্বে",
+    checkOutStartHour: 12,
+    checkOutStartMinute: 0,
+    checkOutEndHour: 12,
+    checkOutEndMinute: 30, // Early before 12:00 PM
+    checkOutWindowLabel: "দুপুর ১২:৩০ টা",
   },
   shift3: {
     id: "shift3",
@@ -485,12 +508,7 @@ const HIFZ_ATTENDANCE_RULES = {
  */
 function getTeacherCategory(designation = "") {
   const norm = String(designation || "").trim();
-  if (
-    norm.includes("হিফজ") ||
-    norm.includes("হিফয") ||
-    norm.includes("হিফ্জ") ||
-    /hifz|hifdh/i.test(norm)
-  ) {
+  if (norm.includes("হিফজ") || norm.includes("হিফয") || norm.includes("হিফ্জ") || /hifz|hifdh/i.test(norm)) {
     return "hifz";
   }
   // Check 'অনাবাসিক' before 'আবাসিক' because 'অনাবাসিক' contains 'আবাসিক'
@@ -519,22 +537,28 @@ function getTeacherShiftRules(category) {
  * @param {string} shiftId ('shift1'|'shift2'|'shift3')
  * @param {Date|string|number} date
  */
-function evaluateTeacherShiftCheckIn(
-  category,
-  shiftId = "shift1",
-  date = new Date(),
-) {
-  const { minutesSinceMidnight } = getDhakaTime(date);
+function evaluateTeacherShiftCheckIn(category, shiftId = "shift1", date = new Date()) {
+  const dhaka = getDhakaTime(date);
+  const { minutesSinceMidnight, dateStr } = dhaka;
 
   if (category === "regular" || !category) {
-    const isLate =
-      minutesSinceMidnight >
-      ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_HOUR * 60 +
-        ATTENDANCE_RULES.ON_TIME_CHECKIN_CUTOFF_MINUTE;
+    const cutoffInfo = getNonResidentialCheckInCutoff(dateStr);
+    const isLate = minutesSinceMidnight > cutoffInfo.cutoffMinutes;
     return {
       status: isLate ? "Late" : "On Time",
       isLate,
-      cutoffMinutes: 485,
+      cutoffMinutes: cutoffInfo.cutoffMinutes,
+      isSaturday: cutoffInfo.isSaturday,
+      cutoffLabel: cutoffInfo.labelBn,
+    };
+  }
+
+  const disabledShifts = getDisabledShiftsForDate(category, dateStr);
+  if (disabledShifts.includes(shiftId)) {
+    return {
+      status: "OFF",
+      isLate: false,
+      isDisabled: true,
     };
   }
 
@@ -545,13 +569,13 @@ function evaluateTeacherShiftCheckIn(
     return { status: "On Time", isLate: false };
   }
 
-  const cutoff =
-    shiftRule.checkInCutoffHour * 60 + shiftRule.checkInCutoffMinute;
+  const cutoff = shiftRule.checkInCutoffHour * 60 + shiftRule.checkInCutoffMinute;
   const isLate = minutesSinceMidnight > cutoff;
 
   return {
     status: isLate ? "Late" : "On Time",
     isLate,
+    isDisabled: false,
     cutoffMinutes: cutoff,
     shift: shiftRule,
   };
@@ -563,22 +587,27 @@ function evaluateTeacherShiftCheckIn(
  * @param {string} shiftId ('shift1'|'shift2'|'shift3')
  * @param {Date|string|number} date
  */
-function evaluateTeacherShiftCheckOut(
-  category,
-  shiftId = "shift1",
-  date = new Date(),
-) {
-  const { minutesSinceMidnight } = getDhakaTime(date);
+function evaluateTeacherShiftCheckOut(category, shiftId = "shift1", date = new Date()) {
+  const dhaka = getDhakaTime(date);
+  const { minutesSinceMidnight, dateStr } = dhaka;
 
   if (category === "regular" || !category) {
-    const isEarly =
-      minutesSinceMidnight <
-      ATTENDANCE_RULES.OFFICE_END_HOUR * 60 +
-        ATTENDANCE_RULES.OFFICE_END_MINUTE;
+    const startOutMinutes =
+      ATTENDANCE_RULES.OFFICE_END_HOUR * 60 + ATTENDANCE_RULES.OFFICE_END_MINUTE;
+    const isEarly = minutesSinceMidnight < startOutMinutes;
     return {
       status: isEarly ? "Early" : "On Time",
       isEarly,
-      startOutMinutes: 790,
+      startOutMinutes,
+    };
+  }
+
+  const disabledShifts = getDisabledShiftsForDate(category, dateStr);
+  if (disabledShifts.includes(shiftId)) {
+    return {
+      status: "OFF",
+      isEarly: false,
+      isDisabled: true,
     };
   }
 
@@ -589,20 +618,20 @@ function evaluateTeacherShiftCheckOut(
     return { status: "On Time", isEarly: false };
   }
 
-  const startOut =
-    shiftRule.checkOutStartHour * 60 + shiftRule.checkOutStartMinute;
+  const startOut = shiftRule.checkOutStartHour * 60 + shiftRule.checkOutStartMinute;
   const isEarly = minutesSinceMidnight < startOut;
 
   return {
     status: isEarly ? "Early" : "On Time",
     isEarly,
+    isDisabled: false,
     startOutMinutes: startOut,
     shift: shiftRule,
   };
 }
 
 /**
- * Determines current active shift based on time of day
+ * Determines current active shift based on time of day (skipping shift2 on Fridays)
  * @param {'regular'|'residential'|'hifz'} category
  * @param {Date|string|number} date
  */
@@ -610,12 +639,14 @@ function getActiveTeacherShift(category, date = new Date()) {
   if (category === "regular" || !category) {
     return null;
   }
-  const { minutesSinceMidnight } = getDhakaTime(date);
+  const { minutesSinceMidnight, isFriday } = getDhakaTime(date);
 
   if (category === "residential") {
     // shift1 check-out is 07:10 (430m). Up to 450m (07:30 AM), consider shift1.
     if (minutesSinceMidnight < 450) return "shift1";
-    // shift2 check-out is 13:10 (790m). Up to 900m (15:00 / 03:00 PM), consider shift2.
+    // On Friday, shift2 is disabled — move directly to shift3 (Evening/Night)
+    if (isFriday) return "shift3";
+    // shift2 check-out is 12:00 (720m). Up to 900m (15:00 / 03:00 PM), consider shift2.
     if (minutesSinceMidnight < 900) return "shift2";
     // Remaining is shift3 (evening/night).
     return "shift3";
@@ -624,6 +655,8 @@ function getActiveTeacherShift(category, date = new Date()) {
   if (category === "hifz") {
     // shift1 check-out is 09:30 (570m). Up to 630m (10:30 AM), consider shift1.
     if (minutesSinceMidnight < 630) return "shift1";
+    // On Friday, shift2 is disabled — move directly to shift3 (Evening/Night)
+    if (isFriday) return "shift3";
     // shift2 check-out is 16:20 (980m). Up to 1020m (17:00 / 05:00 PM), consider shift2.
     if (minutesSinceMidnight < 1020) return "shift2";
     // Remaining is shift3.
@@ -641,8 +674,17 @@ module.exports = {
   HIFZ_ATTENDANCE_RULES,
   calculateDistanceMeters,
   isWithinMadrasaGeofence,
-  validateAttendanceLocation,
+  isValidDateStr,
+  getDayOfWeekFromDateStr,
+  addDaysToDateStr,
+  expandDateRange,
+  getDaysInMonth,
   getDhakaTime,
+  isMultiShiftCategory,
+  isWeeklyOffDay,
+  getDisabledShiftsForDate,
+  getActiveShiftIdsForDate,
+  getNonResidentialCheckInCutoff,
   evaluateCheckInStatus,
   evaluateCheckOutStatus,
   evaluateStaffCheckInStatus,
