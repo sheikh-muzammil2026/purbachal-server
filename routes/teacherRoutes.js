@@ -177,6 +177,20 @@ function teacherRoutes(collections) {
         upsert: true,
       });
 
+      // Single-source-of-truth sync: keep Better Auth `user.image` in sync with teacher CV photo
+      if (profileImage !== undefined && usersCollection) {
+        await usersCollection
+          .updateOne(filter, {
+            $set: {
+              image: String(profileImage || "").trim(),
+              updatedAt: new Date(),
+            },
+          })
+          .catch((syncErr) =>
+            console.warn("User image sync warning:", syncErr?.message || syncErr),
+          );
+      }
+
       if (cleanTeacherId && teacherAttendanceCollection) {
         await teacherAttendanceCollection
           .updateMany(
@@ -214,17 +228,51 @@ function teacherRoutes(collections) {
           .json({ success: false, message: "ইমেইল প্রয়োজন।" });
       }
 
-      const teacher = await teachersCollection.findOne({ email });
+      const cleanEmail = String(email).trim();
+      const emailRegex = new RegExp(
+        `^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
+        "i",
+      );
+
+      const [teacher, userDoc] = await Promise.all([
+        teachersCollection.findOne({ email: { $regex: emailRegex } }),
+        usersCollection
+          ? usersCollection
+              .findOne(
+                { email: { $regex: emailRegex } },
+                { projection: { image: 1, name: 1, email: 1, role: 1 } },
+              )
+              .catch(() => null)
+          : Promise.resolve(null),
+      ]);
+
       if (!teacher) {
+        if (userDoc) {
+          return res.status(200).json({
+            success: true,
+            isNewProfile: true,
+            data: {
+              email: userDoc.email || cleanEmail,
+              fullName: userDoc.name || "",
+              profileImage: userDoc.image || "",
+            },
+          });
+        }
         return res.status(404).json({
           success: false,
           message: "শিক্ষকের প্রোফাইল পাওয়া যায়নি।",
         });
       }
 
+      const syncedProfileImage =
+        teacher.profileImage || userDoc?.image || "";
+
       res.status(200).json({
         success: true,
-        data: teacher,
+        data: {
+          ...teacher,
+          profileImage: syncedProfileImage,
+        },
       });
     } catch (error) {
       console.error("Fetch profile error:", error);
@@ -438,12 +486,20 @@ function teacherRoutes(collections) {
       }
     });
 
+    const userByEmail = new Map();
+    teacherUsers.forEach((u) => {
+      if (u.email) {
+        userByEmail.set(u.email.trim().toLowerCase(), u);
+      }
+    });
+
     const unifiedCatalog = [];
     const seenEmails = new Set();
 
     teachersProfileList.forEach((t, idx) => {
       const emailLower = (t.email || "").trim().toLowerCase();
       if (emailLower) seenEmails.add(emailLower);
+      const matchedUser = emailLower ? userByEmail.get(emailLower) : null;
       const normDesignation = normalizeDesignation(t.designation);
       unifiedCatalog.push({
         ...t,
@@ -452,6 +508,7 @@ function teacherRoutes(collections) {
         fullName: t.fullName || t.name || "নাম পাওয়া যায়নি",
         designation: normDesignation,
         category: getTeacherCategory(normDesignation),
+        profileImage: t.profileImage || t.image || matchedUser?.image || "",
         teacherId: formatFallbackTeacherId(idx, t),
         rawTeacherId: t.teacherId || t.idNo || "",
       });
@@ -2350,6 +2407,8 @@ function teacherRoutes(collections) {
         $set: updateFields,
       });
 
+      let syncedEmail = updateFields.email || "";
+
       if (result.matchedCount === 0) {
         let userDoc = null;
         if (usersCollection && ObjectId.isValid(targetId)) {
@@ -2358,6 +2417,7 @@ function teacherRoutes(collections) {
             .catch(() => null);
         }
         if (userDoc && userDoc.email) {
+          syncedEmail = userDoc.email;
           const escapedEmail = String(userDoc.email).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           const emailFilter = {
             email: { $regex: new RegExp("^" + escapedEmail + "$", "i") },
@@ -2377,6 +2437,31 @@ function teacherRoutes(collections) {
             { upsert: true }
           );
         }
+      } else if (!syncedEmail) {
+        const matchedTeacher = await teachersCollection
+          .findOne(filter, { projection: { email: 1 } })
+          .catch(() => null);
+        if (matchedTeacher?.email) syncedEmail = matchedTeacher.email;
+      }
+
+      // Keep Better Auth `user.image` synced when admin updates a teacher's profile photo
+      if (updateFields.profileImage !== undefined && usersCollection && syncedEmail) {
+        const escapedSyncEmail = String(syncedEmail)
+          .trim()
+          .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        await usersCollection
+          .updateOne(
+            { email: { $regex: new RegExp(`^${escapedSyncEmail}$`, "i") } },
+            {
+              $set: {
+                image: String(updateFields.profileImage || "").trim(),
+                updatedAt: new Date(),
+              },
+            },
+          )
+          .catch((syncErr) =>
+            console.warn("Admin teacher user image sync warning:", syncErr?.message || syncErr),
+          );
       }
 
       res.status(200).json({

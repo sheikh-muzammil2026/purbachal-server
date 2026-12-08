@@ -6,10 +6,18 @@ const {
   sendEmailVerificationEmail,
 } = require("../mailer");
 
+function escapeRegex(value) {
+  return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function userRoutes(collections, helpers) {
   const router = express.Router();
-  const { usersCollection, accountsCollection, verificationTokensCollection } =
-    collections;
+  const {
+    usersCollection,
+    accountsCollection,
+    verificationTokensCollection,
+    teachersCollection,
+  } = collections;
   const { hashUserPassword, verifyUserPassword, getClientBaseUrl } = helpers;
 
   /**
@@ -32,7 +40,7 @@ function userRoutes(collections, helpers) {
         query._id = ObjectId.isValid(userId) ? new ObjectId(userId) : userId;
       } else if (email) {
         query.email = {
-          $regex: new RegExp(`^${String(email).trim()}$`, "i"),
+          $regex: new RegExp(`^${escapeRegex(String(email).trim())}$`, "i"),
         };
       }
 
@@ -44,7 +52,8 @@ function userRoutes(collections, helpers) {
         });
       }
 
-      const updateFields = { updatedAt: new Date() };
+      const now = new Date();
+      const updateFields = { updatedAt: now };
       if (name !== undefined) updateFields.name = String(name).trim();
       if (image !== undefined) updateFields.image = String(image).trim();
 
@@ -52,6 +61,24 @@ function userRoutes(collections, helpers) {
         { _id: user._id },
         { $set: updateFields },
       );
+
+      // Single-source-of-truth sync: mirror profile image to teacher profile if one exists
+      if (image !== undefined && teachersCollection && user.email) {
+        const cleanEmail = String(user.email).trim();
+        await teachersCollection
+          .updateOne(
+            { email: { $regex: new RegExp(`^${escapeRegex(cleanEmail)}$`, "i") } },
+            {
+              $set: {
+                profileImage: String(image).trim(),
+                updatedAt: now,
+              },
+            },
+          )
+          .catch((syncErr) =>
+            console.warn("Teacher photo sync warning:", syncErr?.message || syncErr),
+          );
+      }
 
       const updatedUser = await usersCollection.findOne({ _id: user._id });
 
@@ -390,7 +417,7 @@ function userRoutes(collections, helpers) {
         query._id = ObjectId.isValid(userId) ? new ObjectId(userId) : userId;
       } else if (email) {
         query.email = {
-          $regex: new RegExp(`^${String(email).trim()}$`, "i"),
+          $regex: new RegExp(`^${escapeRegex(String(email).trim())}$`, "i"),
         };
       }
 
@@ -400,6 +427,21 @@ function userRoutes(collections, helpers) {
           success: false,
           message: "ব্যবহারকারী খুঁজে পাওয়া যায়নি।",
         });
+      }
+
+      // Resolve photo from user record, falling back to teacher CV photo if user.image was never set
+      let resolvedImage = user.image || "";
+      if (!resolvedImage && teachersCollection && user.email) {
+        const cleanEmail = String(user.email).trim();
+        const teacherDoc = await teachersCollection
+          .findOne(
+            { email: { $regex: new RegExp(`^${escapeRegex(cleanEmail)}$`, "i") } },
+            { projection: { profileImage: 1 } },
+          )
+          .catch(() => null);
+        if (teacherDoc?.profileImage) {
+          resolvedImage = teacherDoc.profileImage;
+        }
       }
 
       res.status(200).json({
@@ -414,7 +456,7 @@ function userRoutes(collections, helpers) {
           isBanned: Boolean(user.isBanned || user.status === "banned"),
           status:
             user.isBanned || user.status === "banned" ? "banned" : "active",
-          image: user.image || "",
+          image: resolvedImage,
           phone: user.phone || "",
           createdAt: user.createdAt,
         },

@@ -111,6 +111,56 @@ async function connectDB() {
     )
     .catch(() => {});
 
+  // ড্যাশবোর্ড ও প্রোফাইল কুয়েরি দ্রুততর করতে অতিরিক্ত পারফরম্যান্স ইনডেক্স
+  collections.usersCollection
+    .createIndex({ email: 1 }, { name: "idx_users_email" })
+    .catch(() => {});
+  collections.usersCollection
+    .createIndex({ role: 1 }, { name: "idx_users_role" })
+    .catch(() => {});
+  collections.teachersCollection
+    .createIndex({ email: 1 }, { name: "idx_teachers_email" })
+    .catch(() => {});
+  collections.staffCollection
+    .createIndex({ email: 1 }, { name: "idx_staff_email" })
+    .catch(() => {});
+  collections.studentsCollection
+    .createIndex(
+      { status: 1, activity: 1 },
+      { name: "idx_students_status_activity" },
+    )
+    .catch(() => {});
+  collections.studentsCollection
+    .createIndex(
+      { sessionYear: 1, status: 1, activity: 1 },
+      { name: "idx_students_session_status_activity" },
+    )
+    .catch(() => {});
+  collections.admissionCollection
+    .createIndex(
+      { status: 1, createdAt: -1 },
+      { name: "idx_admissions_status_created" },
+    )
+    .catch(() => {});
+  collections.financeIncomesCollection
+    .createIndex({ date: -1 }, { name: "idx_finance_incomes_date" })
+    .catch(() => {});
+  collections.financeIncomesCollection
+    .createIndex(
+      { status: 1, date: -1 },
+      { name: "idx_finance_incomes_status_date" },
+    )
+    .catch(() => {});
+  collections.financeExpensesCollection
+    .createIndex({ date: -1 }, { name: "idx_finance_expenses_date" })
+    .catch(() => {});
+  collections.financeExpensesCollection
+    .createIndex(
+      { status: 1, date: -1 },
+      { name: "idx_finance_expenses_status_date" },
+    )
+    .catch(() => {});
+
   return { client, database, collections };
 }
 
