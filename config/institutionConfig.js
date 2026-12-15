@@ -1,10 +1,10 @@
 /**
- * ==============================================================================
- * CENTRALIZED BACKEND INSTITUTION CONFIGURATION (White-Label Template)
- * ==============================================================================
- * Configure per-madrasah backend settings via environment variables or by editing
- * the defaults below. Eliminates hardcoded institution strings across aim-server.
- * ==============================================================================
+- ==============================================================================
+- CENTRALIZED BACKEND INSTITUTION CONFIGURATION (White-Label Template)
+- ==============================================================================
+- Configure per-madrasah backend settings via environment variables or by editing
+- the defaults below. Eliminates hardcoded institution strings across aim-server.
+- ==============================================================================
  */
 
 const parseCsv = (raw, fallback = []) => {
@@ -72,22 +72,21 @@ const institutionConfig = {
     longitude: parseFloat(process.env.MADRASA_LNG || "90.546755"),
     radiusMeters: parseFloat(process.env.MADRASA_RADIUS || "15"),
     maxAllowedAccuracyMeters: parseFloat(
-      process.env.MADRASA_MAX_ACCURACY || "500",
+      process.env.MADRASA_MAX_ACCURACY || "500"
     ),
     accuracyToleranceMeters: parseFloat(
-      process.env.MADRASA_ACCURACY_TOLERANCE || "50",
+      process.env.MADRASA_ACCURACY_TOLERANCE || "50"
     ),
     nameBn:
       process.env.INSTITUTION_CAMPUS_NAME_BN ||
-      "আস সালাম আইডিয়াল মাদরাসা (এইম) পূর্বাচল ক্যাম্পাস",
+      "আস সালাম আইডিয়াল মাদরাসা (AIM) পূর্বাচল ক্যাম্পাস",
     timezone: process.env.INSTITUTION_TIMEZONE || "Asia/Dhaka",
   },
 
   academics: {
     currentSessionBn: process.env.ACADEMIC_YEAR_BN || "২০২৬",
     currentSessionEn: process.env.ACADEMIC_YEAR_EN || "2026",
-    defaultExamNameBn:
-      process.env.DEFAULT_EXAM_NAME_BN || "২য় সাময়িক পরীক্ষা",
+    defaultExamNameBn: process.env.DEFAULT_EXAM_NAME_BN || "২য় সাময়িক পরীক্ষা",
     strictClassOrder: [
       "প্লে",
       "নার্সারি",
@@ -116,7 +115,6 @@ const institutionConfig = {
       "https://purbachal-server.vercel.app",
       "https://aimpurbachal.com",
       "https://www.aimpurbachal.com",
-      "https://api.aimpurbachal.com",
     ]),
     allowedDomainSuffixes: parseCsv(process.env.CORS_ALLOWED_SUFFIXES, [
       ".aimpurbachal.com",

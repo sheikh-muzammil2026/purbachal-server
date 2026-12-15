@@ -5,6 +5,7 @@
 
 const ABSENT_TOKENS = new Set([
   "A",
+  "AB",
   "ABS",
   "ABSENT",
   "অনুঃ",
@@ -103,6 +104,67 @@ function getCTMarkState(termData) {
   return { status: "empty", mark: 0, isAbsent: false };
 }
 
+function roundMark(val) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return 0;
+  return Math.round(val * 100) / 100;
+}
+
+const MARK_LIMITS = {
+  CT_MAX: 20,
+  EXAM_MAX: 100,
+  TOTAL_MAX: 100,
+  MODEL_TEST_MAX: 20,
+};
+
+function validateMarkEntry({
+  ctVal = null,
+  examVal = null,
+  modelTestVal = null,
+  isModelTestInput = false,
+}) {
+  if (isModelTestInput) {
+    if (typeof modelTestVal === "number") {
+      if (modelTestVal < 0 || modelTestVal > MARK_LIMITS.MODEL_TEST_MAX) {
+        return {
+          valid: false,
+          reason: `মডেল টেস্ট নম্বর ০ থেকে ${MARK_LIMITS.MODEL_TEST_MAX}-এর মধ্যে হতে হবে (পাওয়া গেছে: ${modelTestVal})।`,
+        };
+      }
+    }
+    return { valid: true };
+  }
+
+  if (typeof ctVal === "number") {
+    if (ctVal < 0 || ctVal > MARK_LIMITS.CT_MAX) {
+      return {
+        valid: false,
+        reason: `সিটি (CT) নম্বর ০ থেকে ${MARK_LIMITS.CT_MAX}-এর মধ্যে হতে হবে (পাওয়া গেছে: ${ctVal})।`,
+      };
+    }
+  }
+
+  if (typeof examVal === "number") {
+    if (examVal < 0 || examVal > MARK_LIMITS.EXAM_MAX) {
+      return {
+        valid: false,
+        reason: `মূল পরীক্ষার নম্বর ০ থেকে ${MARK_LIMITS.EXAM_MAX}-এর মধ্যে হতে হবে (পাওয়া গেছে: ${examVal})।`,
+      };
+    }
+  }
+
+  if (typeof ctVal === "number" && typeof examVal === "number") {
+    const combined = roundMark(ctVal + examVal);
+    if (combined > MARK_LIMITS.TOTAL_MAX) {
+      return {
+        valid: false,
+        reason: `সিটি (${ctVal}) + মূল পরীক্ষা (${examVal}) = ${combined}, যা সর্বোচ্চ ${MARK_LIMITS.TOTAL_MAX}-এর বেশি হতে পারবে না।`,
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
 function getSemesterMarkState(termData) {
   if (
     !termData ||
@@ -138,7 +200,7 @@ function getSemesterMarkState(termData) {
   const ctContribution = ctNum ?? 0;
   return {
     status: "present",
-    total: ctContribution + examNum,
+    total: roundMark(ctContribution + examNum),
     ct: ctContribution,
     exam: examNum,
     isAbsent: false,
@@ -160,6 +222,28 @@ function getInstitutionalSubjectPoint(mark) {
   if (num >= 50) return 2.0;
   if (num >= 40) return 1.0;
   return 0.0;
+}
+
+function getInstitutionalSubjectGrade(mark, isAbsent = false) {
+  if (isAbsent) return { grade: "অনুঃ", point: 0.0 };
+  const num = typeof mark === "number" ? mark : parseFloat(mark) || 0;
+  if (num >= 80) return { grade: "A+", point: 5.0 };
+  if (num >= 70) return { grade: "A", point: 4.0 };
+  if (num >= 60) return { grade: "A-", point: 3.0 };
+  if (num >= 50) return { grade: "B", point: 2.0 };
+  if (num >= 40) return { grade: "C", point: 1.0 };
+  return { grade: "F", point: 0.0 };
+}
+
+function getInstitutionalOverallGrade(gpa, isPassed = true) {
+  if (!isPassed) return "F";
+  const num = parseFloat(gpa) || 0;
+  if (num >= 5.0) return "A+";
+  if (num >= 4.0) return "A";
+  if (num >= 3.0) return "A-";
+  if (num >= 2.0) return "B";
+  if (num >= 1.0) return "C";
+  return "F";
 }
 
 /**
@@ -225,6 +309,7 @@ function evaluateStudentForModelTestMerit(studentSubjectMarks = []) {
       totalMarks: 0,
       average: 0,
       isAbsentAll: true,
+      isPartialAbsent: false,
       hasAnyPresent: false,
       totalSubs: 0,
     };
@@ -244,11 +329,14 @@ function evaluateStudentForModelTestMerit(studentSubjectMarks = []) {
     }
   });
 
+  const roundedTotal = roundMark(totalMarks);
   const isAbsentAll = absentCount === mtSubjects.length && mtSubjects.length > 0;
+  const isPartialAbsent = absentCount > 0 && absentCount < mtSubjects.length;
   return {
-    totalMarks,
-    average: mtSubjects.length > 0 ? totalMarks / mtSubjects.length : 0,
+    totalMarks: roundedTotal,
+    average: mtSubjects.length > 0 ? roundedTotal / mtSubjects.length : 0,
     isAbsentAll,
+    isPartialAbsent,
     hasAnyPresent: presentCount > 0,
     totalSubs: mtSubjects.length,
   };
@@ -277,6 +365,9 @@ function evaluateStudentForMerit(studentSubjectMarks = [], examKey = "term1") {
       totalMarks: 0,
       gpa: 0.0,
       isPassed: false,
+      hasFailed: false,
+      isAbsentAll: true,
+      isPartialAbsent: false,
       absentSubsCount: 0,
       totalSubs: 0,
     };
@@ -302,7 +393,6 @@ function evaluateStudentForMerit(studentSubjectMarks = [], examKey = "term1") {
       const is3rdAbsent = s3.status === "absent" || s3.status === "empty";
       if (is3rdAbsent) {
         absentSubsCount++;
-        hasFailedSub = true;
         return;
       }
 
@@ -330,7 +420,6 @@ function evaluateStudentForMerit(studentSubjectMarks = [], examKey = "term1") {
       const state = getSemesterMarkState(getTermDataForKey(item, examKey));
       if (state.status === "absent" || state.status === "empty") {
         absentSubsCount++;
-        hasFailedSub = true;
       } else if (state.total < 40) {
         hasFailedSub = true;
         totalMarks += state.total;
@@ -351,15 +440,21 @@ function evaluateStudentForMerit(studentSubjectMarks = [], examKey = "term1") {
       : 0.0;
 
   return {
-    totalMarks,
+    totalMarks: roundMark(totalMarks),
     gpa,
     isPassed,
+    hasFailed: hasFailedSub,
+    isAbsentAll,
+    isPartialAbsent,
     absentSubsCount,
     totalSubs,
   };
 }
 
 module.exports = {
+  MARK_LIMITS,
+  roundMark,
+  validateMarkEntry,
   isAbsentToken,
   hasMarkValue,
   parseNumericMark,
@@ -372,6 +467,8 @@ module.exports = {
   isModelTestOnlyRecord,
   shouldExcludeSpokenEnglishForTerm,
   getInstitutionalSubjectPoint,
+  getInstitutionalSubjectGrade,
+  getInstitutionalOverallGrade,
   evaluateStudentForMerit,
   evaluateStudentForModelTestMerit,
 };

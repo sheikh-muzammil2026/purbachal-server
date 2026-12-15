@@ -59,7 +59,9 @@ async function connectDB() {
     seatPlansCollection: database.collection("seat_plan"),
     financeIncomesCollection: database.collection("finance_incomes"),
     financeExpensesCollection: database.collection("finance_expenses"),
+    financeAdvancesCollection: database.collection("finance_advances"),
     financeCategoriesCollection: database.collection("finance_categories"),
+    financeDueVouchersCollection: database.collection("finance_due_vouchers"),
     teachersCollection: database.collection("teachers"),
     usersCollection: database.collection("user"),
     accountsCollection: database.collection("account"),
@@ -111,53 +113,35 @@ async function connectDB() {
     )
     .catch(() => {});
 
-  // ড্যাশবোর্ড ও প্রোফাইল কুয়েরি দ্রুততর করতে অতিরিক্ত পারফরম্যান্স ইনডেক্স
-  collections.usersCollection
-    .createIndex({ email: 1 }, { name: "idx_users_email" })
-    .catch(() => {});
-  collections.usersCollection
-    .createIndex({ role: 1 }, { name: "idx_users_role" })
-    .catch(() => {});
-  collections.teachersCollection
-    .createIndex({ email: 1 }, { name: "idx_teachers_email" })
-    .catch(() => {});
-  collections.staffCollection
-    .createIndex({ email: 1 }, { name: "idx_staff_email" })
-    .catch(() => {});
-  collections.studentsCollection
+  // অগ্রিম ভাউচার ইউনিক ইনডেক্স (ADB-ddmmyy001)
+  collections.financeAdvancesCollection
     .createIndex(
-      { status: 1, activity: 1 },
-      { name: "idx_students_status_activity" },
+      { advanceNo: 1 },
+      { unique: true, name: "unique_advance_no" },
     )
-    .catch(() => {});
-  collections.studentsCollection
+    .catch((idxErr) => {
+      console.warn(
+        "Finance advance unique index warning:",
+        idxErr?.message || idxErr,
+      );
+    });
+
+  // বকেয়া ভাউচার ইনডেক্স (DUE-YYMMDD-StudentId)
+  collections.financeDueVouchersCollection
     .createIndex(
-      { sessionYear: 1, status: 1, activity: 1 },
-      { name: "idx_students_session_status_activity" },
+      { voucherNo: 1 },
+      { unique: true, name: "unique_due_voucher_no" },
     )
-    .catch(() => {});
-  collections.admissionCollection
+    .catch((idxErr) => {
+      console.warn(
+        "Finance due voucher unique index warning:",
+        idxErr?.message || idxErr,
+      );
+    });
+  collections.financeDueVouchersCollection
     .createIndex(
-      { status: 1, createdAt: -1 },
-      { name: "idx_admissions_status_created" },
-    )
-    .catch(() => {});
-  collections.financeIncomesCollection
-    .createIndex({ date: -1 }, { name: "idx_finance_incomes_date" })
-    .catch(() => {});
-  collections.financeIncomesCollection
-    .createIndex(
-      { status: 1, date: -1 },
-      { name: "idx_finance_incomes_status_date" },
-    )
-    .catch(() => {});
-  collections.financeExpensesCollection
-    .createIndex({ date: -1 }, { name: "idx_finance_expenses_date" })
-    .catch(() => {});
-  collections.financeExpensesCollection
-    .createIndex(
-      { status: 1, date: -1 },
-      { name: "idx_finance_expenses_status_date" },
+      { studentId: 1, status: 1, createdAt: -1 },
+      { name: "idx_due_vouchers_student_status" },
     )
     .catch(() => {});
 

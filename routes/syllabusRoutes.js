@@ -1,5 +1,9 @@
 const express = require("express");
-const { DEFAULT_SYLLABUS } = require("../utils/subjectConfig");
+const {
+  DEFAULT_SYLLABUS,
+  CLASS_FOUR_EXCLUDED_BGS_NAMES,
+  isExcludedSubjectForClass,
+} = require("../utils/subjectConfig");
 
 function syllabusRoutes(collectionsOrApp, helpers, database) {
   let app = null;
@@ -37,6 +41,11 @@ function syllabusRoutes(collectionsOrApp, helpers, database) {
           );
         }
       }
+      // চতুর্থ শ্রেণির সিলেবাস থেকে "বাংলাদেশ ও বিশ্বপরিচয়" / "বাউবি" স্বয়ংক্রিয়ভাবে অপসারণ
+      await syllabusCollection.updateMany(
+        { class: "চতুর্থ" },
+        { $pull: { subjects: { $in: CLASS_FOUR_EXCLUDED_BGS_NAMES } } },
+      );
     } catch (err) {
       console.error("Error ensuring syllabus data:", err);
     }
@@ -57,10 +66,13 @@ function syllabusRoutes(collectionsOrApp, helpers, database) {
       if (className) {
         const item = await syllabusCollection.findOne({ class: className });
         if (item) {
+          const cleanSubjects = (item.subjects || []).filter(
+            (sub) => !isExcludedSubjectForClass(sub, item.class || className),
+          );
           return res.status(200).json({
             success: true,
-            data: item,
-            subjects: item.subjects || [],
+            data: { ...item, subjects: cleanSubjects },
+            subjects: cleanSubjects,
           });
         }
         return res.status(404).json({
@@ -78,16 +90,20 @@ function syllabusRoutes(collectionsOrApp, helpers, database) {
       // সহজ ব্যবহারের জন্য classSubjects অবজেক্ট তৈরি
       const classSubjects = {};
       const categories = {};
-      allSyllabus.forEach((item) => {
-        classSubjects[item.class] = item.subjects || [];
+      const sanitizedSyllabus = allSyllabus.map((item) => {
+        const cleanSubjects = (item.subjects || []).filter(
+          (sub) => !isExcludedSubjectForClass(sub, item.class),
+        );
+        classSubjects[item.class] = cleanSubjects;
         const dept = item.department || "অন্যান্য";
         if (!categories[dept]) categories[dept] = [];
         categories[dept].push(item.class);
+        return { ...item, subjects: cleanSubjects };
       });
 
       res.status(200).json({
         success: true,
-        data: allSyllabus,
+        data: sanitizedSyllabus,
         classSubjects: classSubjects,
         categories: categories,
       });
@@ -123,11 +139,15 @@ function syllabusRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
+      const sanitizedSubjects = subjects.filter(
+        (sub) => !isExcludedSubjectForClass(sub, className),
+      );
+
       const updateDoc = {
         $set: {
           class: className,
           department: department || "অন্যান্য",
-          subjects: subjects,
+          subjects: sanitizedSubjects,
           order: order !== undefined ? Number(order) : 99,
           updatedAt: new Date(),
         },
