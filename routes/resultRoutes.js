@@ -1,4 +1,6 @@
 const express = require("express");
+const institutionConfig = require("../config/institutionConfig");
+const { getStudentLiveLedger } = require("../utils/studentFinanceLedger");
 const {
   CLASS_FOUR_EXCLUDED_BGS_NAMES,
   isExcludedSubjectForClass,
@@ -40,8 +42,36 @@ function resultRoutes(collectionsOrApp, helpers, database) {
     studentsCollection,
     admissionCollection,
     syllabusCollection,
+    classTeacherAssignmentsCollection,
   } = collections;
-  const { getAuthUser, isAdminUser, sanitizeYear } = authHelpers;
+  const { getAuthUser, isAdminUser, sanitizeYear, escapeRegex } = authHelpers;
+
+  const normalizeClassForTeacher = (val = "") => {
+    const s = String(val || "").trim().toLowerCase().replace(/\s+/g, " ");
+    if (s === "আমপারা/কায়দা" || s === "কায়দা/আমপারা" || s === "কায়দা / আমপারা") {
+      return "কায়দা/আমপারা";
+    }
+    if (s === "নাযেরা" || s === "নাজেরা") return "নাজেরা";
+    if (s === "অষ্টম" || s === "৮ম শ্রেণি" || s === "৮ম") return "অষ্টম";
+    return s;
+  };
+
+  const isAssignedClassTeacher = async (authUser, targetClass) => {
+    if (!authUser || !authUser.email || !targetClass) return false;
+    if (!classTeacherAssignmentsCollection) return false;
+    const cleanEmail = String(authUser.email).trim().toLowerCase();
+    const safeRegex = escapeRegex
+      ? new RegExp(`^${escapeRegex(cleanEmail)}$`, "i")
+      : new RegExp(`^${cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i");
+    const assignments = await classTeacherAssignmentsCollection
+      .find({ teacherEmail: { $regex: safeRegex }, isActive: { $ne: false } })
+      .toArray()
+      .catch(() => []);
+    const targetNorm = normalizeClassForTeacher(targetClass);
+    return assignments.some(
+      (a) => normalizeClassForTeacher(a.className) === targetNorm,
+    );
+  };
 
   const getSyllabusMapForClass = async (className) => {
     if (!className || className === "N/A" || !syllabusCollection) return null;
@@ -274,7 +304,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       const examKey = normalizeExamKey(examType);
 
       const targetPublished = Boolean(isPublished);
-      const academicYear = sanitizeYear(year, "২০২৬");
+      const academicYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       const filter = {
         year: { $regex: new RegExp(`^${academicYear}`) },
@@ -467,7 +497,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const academicYear = sanitizeYear(year, "২০২৬");
+      const academicYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       const filter = {
         year: { $regex: new RegExp(`^${academicYear}`) },
@@ -526,7 +556,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const cleanYear = sanitizeYear(year, "২০২৬");
+      const cleanYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       if (isExcludedSubjectForClass(subject, studentClass)) {
         return res.status(200).json({
@@ -625,7 +655,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const targetYear = sanitizeYear(year, "২০২৬");
+      const targetYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       // ১. ডায়নামিক ফিল্টার অবজেক্ট দিয়ে ওই ক্লাসের Approved এবং Active শিক্ষার্থীদের খুঁজে বের করা
       const studentQuery = {
@@ -665,9 +695,30 @@ function resultRoutes(collectionsOrApp, helpers, database) {
       const { isPublished, isCTPublished, isModelTestPublished } =
         resolvePublishFlags(marksList, examKey);
 
-      // ৪. Access Control: সক্রিয় ট্যাব (term / ct / modelTest) অনুযায়ী আলাদা পাবলিশ অ্যাক্সেস চেক
+      // ৪. Access Control: শ্রেণি শিক্ষক অ্যাসাইনমেন্ট + পাবলিশ অ্যাক্সেস চেক
       const authUser = await getAuthUser(req);
       const isAdmin = isAdminUser(authUser);
+
+      if (!isAdmin) {
+        const assigned = await isAssignedClassTeacher(authUser, className);
+        if (!assigned) {
+          return res.status(403).json({
+            success: false,
+            notAssignedClassTeacher: true,
+            isPublished: false,
+            isCTPublished: false,
+            isModelTestPublished: false,
+            message:
+              "আপনি এই শ্রেণির নির্ধারিত শ্রেণি শিক্ষক নন। শুধুমাত্র নির্ধারিত শ্রেণি শিক্ষক তাঁর অ্যাসাইনকৃত শ্রেণির প্রকাশিত ফলাফল দেখতে ও প্রিন্ট করতে পারবেন।",
+            data: [],
+            total: 0,
+            page: pageNum,
+            limit: limitNum,
+            totalPages: 1,
+          });
+        }
+      }
+
       const isScopePublished =
         activeScope === "modelTest"
           ? isModelTestPublished
@@ -683,10 +734,10 @@ function resultRoutes(collectionsOrApp, helpers, database) {
           isModelTestPublished: isModelTestPublished,
           message:
             activeScope === "modelTest"
-              ? "মডেল টেস্ট ফলাফল এখনো প্রকাশ করা হয়নি। শুধুমাত্র অ্যাডমিন দেখতে পারবেন।"
+              ? "মডেল টেস্ট ফলাফল এখনো প্রকাশ করা হয়নি। অ্যাডমিন প্রকাশ করলে দেখতে পারবেন।"
               : activeScope === "ct"
-                ? "সিটি (Class Test) ফলাফল এখনো প্রকাশ করা হয়নি। শুধুমাত্র অ্যাডমিন দেখতে পারবেন।"
-                : "সাময়িক ফলাফল এখনো প্রকাশ করা হয়নি। শুধুমাত্র অ্যাডমিন শ্রেণিভিত্তিক ফলাফল দেখতে পারবেন।",
+                ? "সিটি (Class Test) ফলাফল এখনো প্রকাশ করা হয়নি। অ্যাডমিন প্রকাশ করলে দেখতে পারবেন।"
+                : "সাময়িক ফলাফল এখনো প্রকাশ করা হয়নি। অ্যাডমিন ফলাফল প্রকাশ করলে শ্রেণিভিত্তিক ফলাফল দেখতে ও প্রিন্ট করতে পারবেন।",
           data: [],
           total: total,
           page: pageNum,
@@ -882,7 +933,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
             ? "ct"
             : "term";
 
-      const targetYear = sanitizeYear(year, "২০২৬");
+      const targetYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       const bnToEnDigits = (str = "") =>
         String(str).replace(/[০-৯]/g, (d) => "০১২৩৪৫৬৭৮৯".indexOf(d));
@@ -956,6 +1007,26 @@ function resultRoutes(collectionsOrApp, helpers, database) {
 
       const authUser = await getAuthUser(req);
       const isAdmin = isAdminUser(authUser);
+      const isStudentOrParent =
+        authUser &&
+        (String(authUser.role || "").toLowerCase() === "student" ||
+          String(authUser.role || "").toLowerCase() === "parent");
+
+      // শিক্ষার্থী/অভিভাবক রোলের জন্য বকেয়া যাচাই (Due-Gate Enforcement on Backend)
+      if (isStudentOrParent) {
+        const ledger = await getStudentLiveLedger(collections, student);
+        const dueAmount = ledger?.summary?.netPayable ?? 0;
+        if (dueAmount > 0) {
+          return res.status(403).json({
+            success: false,
+            blockedByDue: true,
+            dueAmount,
+            dueVoucherPath: `/dashboard/parent/payments?studentId=${encodeURIComponent(canonicalStudentId)}#due-voucher`,
+            message: `আপনার মোট ৳ ${dueAmount.toLocaleString("bn-BD")} বকেয়া রয়েছে। ফলাফল দেখার ও প্রিন্ট করার জন্য সম্পূর্ণ বকেয়া পরিশোধ করুন।`,
+          });
+        }
+      }
+
       const isScopePublished =
         requestedScope === "modelTest"
           ? isModelTestPublished
@@ -1285,7 +1356,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const academicYear = sanitizeYear(year, "২০২৬");
+      const academicYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
 
       // অথেনটিকেশন ও টিচার ক্রেডেনশিয়াল নির্ধারণ
       const authUser = await getAuthUser(req);
@@ -1483,7 +1554,7 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         });
       }
 
-      const targetYear = sanitizeYear(year, "২০২৬");
+      const targetYear = sanitizeYear(year, institutionConfig.academics.currentSessionBn);
       const examKey = normalizeExamKey(examType);
 
       const classStudentQuery = {
@@ -1533,6 +1604,35 @@ function resultRoutes(collectionsOrApp, helpers, database) {
         rawMarks,
         examKey,
       );
+
+      // Access Control for class-summary: Non-admins must be assigned Class Teacher AND result must be published
+      const authUserSummary = await getAuthUser(req);
+      const isAdminSummary = isAdminUser(authUserSummary);
+      if (!isAdminSummary) {
+        const assigned = await isAssignedClassTeacher(
+          authUserSummary,
+          studentClass,
+        );
+        if (!assigned) {
+          return res.status(403).json({
+            success: false,
+            notAssignedClassTeacher: true,
+            isPublished: false,
+            isCTPublished: false,
+            message: "আপনি এই শ্রেণির নির্ধারিত শ্রেণি শিক্ষক নন।",
+            data: [],
+          });
+        }
+        if (!isPublished) {
+          return res.status(403).json({
+            success: false,
+            isPublished: false,
+            isCTPublished,
+            message: "এই শ্রেণির ফলাফল এখনো প্রকাশ করা হয়নি।",
+            data: [],
+          });
+        }
+      }
 
       const syllabusMap = await getSyllabusMapForClass(studentClass);
       const subjects = sortSubjectsByClassOrder(

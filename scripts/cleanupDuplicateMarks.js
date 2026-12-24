@@ -8,6 +8,7 @@
  */
 require("dotenv").config();
 const { connectDB, client } = require("../config/db");
+const institutionConfig = require("../config/institutionConfig");
 
 const getStudentClass = (s) => {
   if (!s) return "N/A";
@@ -143,13 +144,14 @@ async function runCleanup() {
     }
 
     // Verify specifically for 04348 and 04168
+    const targetYearBn = institutionConfig.academics.currentSessionBn;
     for (const targetId of ["04348", "04168"]) {
       const remaining = await marksCollection
-        .find({ studentId: targetId, year: "২০২৬" })
+        .find({ studentId: targetId, year: targetYearBn })
         .project({ subject: 1, class: 1, "term2.ct": 1, "term2.exam": 1, "term2.isPublished": 1 })
         .toArray();
       console.log(
-        `📋 Verification for studentId ${targetId} (Year ২০২৬): ${remaining.length} unique subject document(s):`,
+        `📋 Verification for studentId ${targetId} (Year ${targetYearBn}): ${remaining.length} unique subject document(s):`,
         remaining.map((r) => `${r.subject} (${r.class}): CT=${r.term2?.ct}, Exam=${r.term2?.exam}`),
       );
     }

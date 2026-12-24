@@ -10,7 +10,13 @@ function userRoutes(collections, helpers) {
   const router = express.Router();
   const { usersCollection, accountsCollection, verificationTokensCollection } =
     collections;
-  const { hashUserPassword, verifyUserPassword, getClientBaseUrl } = helpers;
+  const {
+    hashUserPassword,
+    verifyUserPassword,
+    getClientBaseUrl,
+    getAuthUser,
+    bnToEnDigits,
+  } = helpers;
 
   /**
    * ১. প্রোফাইল ইনফো আপডেট API (নাম ও ছবি)
@@ -92,7 +98,7 @@ function userRoutes(collections, helpers) {
    */
   router.post("/api/user/change-password", async (req, res) => {
     try {
-      const { userId, email, currentPassword, newPassword } = req.body;
+      const { userId, email, currentPassword, newPassword } = req.body || {};
 
       if (!currentPassword || !newPassword) {
         return res.status(400).json({
@@ -101,21 +107,33 @@ function userRoutes(collections, helpers) {
         });
       }
 
-      if (newPassword.length < 6) {
+      if (String(newPassword).length < 6) {
         return res.status(400).json({
           success: false,
           message: "নতুন পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।",
         });
       }
 
+      // সেশন হেডার থেকে প্রমাণীকৃত ইউজার নির্ণয় (নিরাপত্তার জন্য অগ্রাধিকার)
+      const authUser = getAuthUser ? await getAuthUser(req) : null;
+
       let user = null;
-      if (userId) {
+      const targetUserId = authUser?.id || userId;
+      const targetEmail = authUser?.email || email;
+
+      if (targetUserId) {
+        const strId = String(targetUserId).trim();
+        const idOr = [{ _id: strId }, { id: strId }];
+        if (ObjectId.isValid(strId)) {
+          try {
+            idOr.unshift({ _id: new ObjectId(strId) });
+          } catch (_) {}
+        }
+        user = await usersCollection.findOne({ $or: idOr });
+      }
+      if (!user && targetEmail) {
         user = await usersCollection.findOne({
-          _id: ObjectId.isValid(userId) ? new ObjectId(userId) : userId,
-        });
-      } else if (email) {
-        user = await usersCollection.findOne({
-          email: { $regex: new RegExp(`^${String(email).trim()}$`, "i") },
+          email: { $regex: new RegExp(`^${String(targetEmail).trim()}$`, "i") },
         });
       }
 
@@ -142,10 +160,22 @@ function userRoutes(collections, helpers) {
         });
       }
 
-      const isCurrentValid = await verifyUserPassword(
+      let isCurrentValid = await verifyUserPassword(
         account.password,
-        currentPassword,
+        String(currentPassword),
       );
+
+      // বাংলা ডিজিট দিয়ে ডিফল্ট শিক্ষার্থী আইডি পাসওয়ার্ড দিলেও যাচাই সাপোর্ট
+      if (!isCurrentValid && bnToEnDigits) {
+        const normalizedCurrent = bnToEnDigits(String(currentPassword).trim());
+        if (normalizedCurrent && normalizedCurrent !== String(currentPassword)) {
+          isCurrentValid = await verifyUserPassword(
+            account.password,
+            normalizedCurrent,
+          );
+        }
+      }
+
       if (!isCurrentValid) {
         return res.status(400).json({
           success: false,
@@ -153,23 +183,36 @@ function userRoutes(collections, helpers) {
         });
       }
 
-      const newHashedPassword = await hashUserPassword(newPassword);
+      const newHashedPassword = await hashUserPassword(String(newPassword));
+      const now = new Date();
 
       await accountsCollection.updateOne(
         { _id: account._id },
         {
           $set: {
             password: newHashedPassword,
-            updatedAt: new Date(),
+            updatedAt: now,
           },
         },
       );
 
-      // সুরক্ষার জন্য নোটিফিকেশন ইমেইল প্রেরণ
-      sendPasswordChangedNotification({
-        to: user.email,
-        name: user.name,
-      }).catch((e) => console.error("Notification email error:", e));
+      await usersCollection.updateOne(
+        { _id: user._id },
+        {
+          $set: {
+            mustChangePassword: false,
+            updatedAt: now,
+          },
+        },
+      );
+
+      // সুরক্ষার জন্য নোটিফিকেশন ইমেইল প্রেরণ (সিন্থেটিক .local পোর্টাল ইমেইল বাদে)
+      if (user.email && !String(user.email).endsWith(".local")) {
+        sendPasswordChangedNotification({
+          to: user.email,
+          name: user.name,
+        }).catch((e) => console.error("Notification email error:", e));
+      }
 
       res.json({
         success: true,
@@ -416,6 +459,13 @@ function userRoutes(collections, helpers) {
             user.isBanned || user.status === "banned" ? "banned" : "active",
           image: user.image || "",
           phone: user.phone || "",
+          studentId: user.studentId || "",
+          studentMongoId: user.studentMongoId || "",
+          linkedStudentIds: Array.isArray(user.linkedStudentIds)
+            ? user.linkedStudentIds
+            : user.studentId
+              ? [user.studentId]
+              : [],
           createdAt: user.createdAt,
         },
       });

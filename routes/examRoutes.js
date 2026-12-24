@@ -1,4 +1,5 @@
 const express = require("express");
+const institutionConfig = require("../config/institutionConfig");
 
 function examRoutes(collections, helpers, database) {
   const router = express.Router();
@@ -81,7 +82,7 @@ function examRoutes(collections, helpers, database) {
       const years = Array.from(yearSet).sort(
         (a, b) => Number(bnToEn(b)) - Number(bnToEn(a))
       );
-      const academicYear = requestedYearBn || years[0] || "২০২৬";
+      const academicYear = requestedYearBn || years[0] || institutionConfig.academics.currentSessionBn;
       if (!years.includes(academicYear)) {
         years.unshift(academicYear);
       }
@@ -420,7 +421,7 @@ function examRoutes(collections, helpers, database) {
       const years = Array.from(yearSet).sort(
         (a, b) => Number(bnToEn(b)) - Number(bnToEn(a))
       );
-      const academicYear = requestedYearBn || routineYearBn || years[0] || "২০২৬";
+      const academicYear = requestedYearBn || routineYearBn || years[0] || institutionConfig.academics.currentSessionBn;
       if (!years.includes(academicYear)) {
         years.unshift(academicYear);
       }
@@ -696,12 +697,12 @@ function examRoutes(collections, helpers, database) {
           "seatPlan.hallNo": cleanHallNo,
           "seatPlan.benchNo": cleanBenchNo,
           "seatPlan.seatNo": cleanSeatNo,
-          "seatPlan.academicYear": rawYear || "২০২৬",
+          "seatPlan.academicYear": rawYear || institutionConfig.academics.currentSessionBn,
           "seatPlan.examName": cleanExamName,
           hallNo: cleanHallNo,
           benchNo: cleanBenchNo,
           seatNo: cleanSeatNo,
-          academicYear: rawYear || "২০২৬",
+          academicYear: rawYear || institutionConfig.academics.currentSessionBn,
           examName: cleanExamName,
           updatedAt: new Date(),
         },
@@ -716,7 +717,7 @@ function examRoutes(collections, helpers, database) {
           hallNo: cleanHallNo,
           benchNo: cleanBenchNo,
           seatNo: cleanSeatNo,
-          academicYear: rawYear || "২০২৬",
+          academicYear: rawYear || institutionConfig.academics.currentSessionBn,
           examName: cleanExamName,
         },
       });
@@ -889,7 +890,7 @@ function examRoutes(collections, helpers, database) {
         metaData: {
           className,
           examName,
-          englishYear: sanitizeYear(englishYear, "২০২৬"),
+          englishYear: sanitizeYear(englishYear, institutionConfig.academics.currentSessionBn),
           hijriYear: sanitizeYear(hijriYear, "১৪৪৭"),
         },
         subjects: subjectsList,

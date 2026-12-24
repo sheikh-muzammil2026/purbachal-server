@@ -1,6 +1,7 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
 const institutionConfig = require("../config/institutionConfig");
+const { getStudentLiveLedger } = require("../utils/studentFinanceLedger");
 
 function admitCardRoutes(collections, helpers) {
   const router = express.Router();
@@ -10,7 +11,7 @@ function admitCardRoutes(collections, helpers) {
     seatPlansCollection,
     settingsCollection,
   } = collections;
-  const { sanitizeYear } = helpers;
+  const { sanitizeYear, getAuthUser, isStudentOrParentUser } = helpers;
 
   /**
    * পরীক্ষার নামের তালিকা পাওয়ার API
@@ -114,8 +115,8 @@ function admitCardRoutes(collections, helpers) {
             "কলম/পেন্সিল, রাবারসহ প্রয়োজনীয় জিনিস সাথে আনতে হবে",
           ],
           signatures: {
-            principal: "/principle's_signature.jpg",
-            controller: "/principle's_signature.jpg",
+            principal: institutionConfig.assets.principalSignature,
+            controller: institutionConfig.assets.controllerSignature,
           },
         };
         await settingsCollection.insertOne(admitCardSettings);
@@ -202,7 +203,7 @@ function admitCardRoutes(collections, helpers) {
           fatherNameEnglish: student.fatherNameEnglish || "N/A",
           studentImage: student.studentImage || student.photoUrl || "",
           photoUrl: student.photoUrl || student.studentImage || "",
-          sessionYear: sanitizeYear(student.sessionYear, "২০২৬"),
+          sessionYear: sanitizeYear(student.sessionYear, institutionConfig.academics.currentSessionBn),
           divisionName,
           divisionKey,
           className,
@@ -285,6 +286,22 @@ function admitCardRoutes(collections, helpers) {
         });
       }
 
+      // শিক্ষার্থী/অভিভাবক রোলের জন্য বকেয়া যাচাই (Due-Gate Enforcement)
+      const authUser = getAuthUser ? await getAuthUser(req) : null;
+      if (isStudentOrParentUser && isStudentOrParentUser(authUser)) {
+        const ledger = await getStudentLiveLedger(collections, student);
+        const dueAmount = ledger?.summary?.netPayable ?? 0;
+        if (dueAmount > 0) {
+          return res.status(403).json({
+            success: false,
+            blockedByDue: true,
+            dueAmount,
+            dueVoucherPath: `/dashboard/parent/payments?studentId=${encodeURIComponent(student.studentId || "")}#due-voucher`,
+            message: `আপনার মোট ৳ ${dueAmount.toLocaleString("bn-BD")} বকেয়া রয়েছে। প্রবেশপত্র (Admit Card) সংগ্রহের জন্য সম্পূর্ণ বকেয়া পরিশোধ করুন।`,
+          });
+        }
+      }
+
       const routines = await routinesCollection
         .find({ examTitle: examName })
         .toArray();
@@ -310,8 +327,8 @@ function admitCardRoutes(collections, helpers) {
             "কলম/পেন্সিল, রাবারসহ প্রয়োজনীয় জিনিস সাথে আনতে হবে",
           ],
           signatures: {
-            principal: "/principle's_signature.jpg",
-            controller: "/principle's_signature.jpg",
+            principal: institutionConfig.assets.principalSignature,
+            controller: institutionConfig.assets.controllerSignature,
           },
         };
         await settingsCollection.insertOne(admitCardSettings);
@@ -391,7 +408,7 @@ function admitCardRoutes(collections, helpers) {
         fatherNameEnglish: student.fatherNameEnglish || "N/A",
         studentImage: student.studentImage || student.photoUrl || "",
         photoUrl: student.photoUrl || student.studentImage || "",
-        sessionYear: sanitizeYear(student.sessionYear, "২০২৬"),
+        sessionYear: sanitizeYear(student.sessionYear, institutionConfig.academics.currentSessionBn),
         divisionName,
         divisionKey,
         className,

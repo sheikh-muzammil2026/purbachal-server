@@ -1,6 +1,6 @@
 /**
  * Shared backend result calculation, absenteeism, Spoken English exclusion,
- * and 3rd-Semester combined pass/fail utilities for aim-server.
+ * and 3rd-Semester combined pass/fail utilities for the backend server.
  */
 
 const ABSENT_TOKENS = new Set([

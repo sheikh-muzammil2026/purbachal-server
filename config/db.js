@@ -78,6 +78,13 @@ async function connectDB() {
     offDaysCollection: database.collection("attendance_off_days"),
     teacherLeavesCollection: database.collection("teacher_leaves"),
     parentFeedbacksCollection: database.collection("parent_feedbacks"),
+    noticesCollection: database.collection("notices"),
+    classTeacherAssignmentsCollection: database.collection(
+      "class_teacher_assignments",
+    ),
+    auditLogsCollection: database.collection("audit_logs"),
+    certificatesCollection: database.collection("certificates"),
+    leaveApplicationsCollection: database.collection("leave_applications"),
   };
 
   // ডুপ্লিকেট মার্কস রোধে ইউনিক কম্পাউন্ড ইনডেক্স নিশ্চিত করা
@@ -113,6 +120,31 @@ async function connectDB() {
     )
     .catch(() => {});
 
+  // শিক্ষক ছুটির আবেদন (leave_applications) ইউনিক ও সার্চ ইনডেক্স
+  collections.leaveApplicationsCollection
+    .createIndex(
+      { application_no: 1 },
+      { unique: true, sparse: true, name: "unique_leave_application_no" },
+    )
+    .catch((idxErr) => {
+      console.warn(
+        "Leave application_no unique index warning:",
+        idxErr?.message || idxErr,
+      );
+    });
+  collections.leaveApplicationsCollection
+    .createIndex(
+      { teacherEmail: 1, year: 1, status: 1 },
+      { name: "idx_leave_apps_teacher_year_status" },
+    )
+    .catch(() => {});
+  collections.leaveApplicationsCollection
+    .createIndex(
+      { status: 1, createdAt: -1 },
+      { name: "idx_leave_apps_status_created" },
+    )
+    .catch(() => {});
+
   // অগ্রিম ভাউচার ইউনিক ইনডেক্স (ADB-ddmmyy001)
   collections.financeAdvancesCollection
     .createIndex(
@@ -142,6 +174,83 @@ async function connectDB() {
     .createIndex(
       { studentId: 1, status: 1, createdAt: -1 },
       { name: "idx_due_vouchers_student_status" },
+    )
+    .catch(() => {});
+
+  // স্টুডেন্ট আইডি দিয়ে লগইন ও পোর্টাল ইউজার লিংকিং ইনডেক্স
+  collections.usersCollection
+    .createIndex(
+      { studentId: 1 },
+      { sparse: true, name: "idx_users_student_id" },
+    )
+    .catch(() => {});
+
+  // শ্রেণি শিক্ষক অ্যাসাইনমেন্ট ও টার্গেটেড নোটিশ ইনডেক্স
+  collections.classTeacherAssignmentsCollection
+    .createIndex(
+      { teacherEmail: 1, isActive: 1 },
+      { name: "idx_class_teachers_email_active" },
+    )
+    .catch(() => {});
+  collections.classTeacherAssignmentsCollection
+    .createIndex(
+      { className: 1, division: 1, isActive: 1 },
+      { name: "idx_class_teachers_class_div" },
+    )
+    .catch(() => {});
+  collections.noticesCollection
+    .createIndex(
+      { audienceType: 1, isActive: 1, createdAt: -1 },
+      { name: "idx_notices_audience_active" },
+    )
+    .catch(() => {});
+  collections.noticesCollection
+    .createIndex(
+      { targetClass: 1, isActive: 1 },
+      { sparse: true, name: "idx_notices_target_class" },
+    )
+    .catch(() => {});
+  collections.noticesCollection
+    .createIndex(
+      { targetStudentId: 1, isActive: 1 },
+      { sparse: true, name: "idx_notices_target_student" },
+    )
+    .catch(() => {});
+
+  // সুপার অ্যাডমিন গ্লোবাল CRUD অডিট লগ ইনডেক্স
+  collections.auditLogsCollection
+    .createIndex({ timestamp: -1 }, { name: "idx_audit_logs_timestamp" })
+    .catch(() => {});
+  collections.auditLogsCollection
+    .createIndex(
+      { "actor.role": 1, timestamp: -1 },
+      { name: "idx_audit_logs_actor_role" },
+    )
+    .catch(() => {});
+  collections.auditLogsCollection
+    .createIndex(
+      { action: 1, timestamp: -1 },
+      { name: "idx_audit_logs_action" },
+    )
+    .catch(() => {});
+  collections.auditLogsCollection
+    .createIndex(
+      { module: 1, timestamp: -1 },
+      { name: "idx_audit_logs_module" },
+    )
+    .catch(() => {});
+
+  // Certificate auto-code unique index & student+session+type lookup index
+  collections.certificatesCollection
+    .createIndex(
+      { certificateCode: 1 },
+      { unique: true, sparse: true, name: "unique_certificate_code" },
+    )
+    .catch(() => {});
+  collections.certificatesCollection
+    .createIndex(
+      { studentId: 1, sessionYear: 1, certType: 1 },
+      { name: "idx_certificates_student_session_type" },
     )
     .catch(() => {});
 

@@ -200,7 +200,7 @@ function getDhakaTime(date = new Date()) {
   const dateObj = date instanceof Date ? date : new Date(date);
 
   const formatter = new Intl.DateTimeFormat("en-US", {
-    timeZone: "Asia/Dhaka",
+    timeZone: institutionConfig.campus.timezone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",

@@ -1,10 +1,26 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
+const { requireAdmin } = require("../middleware/authMiddleware");
+const { ensureStudentPortalAccount } = require("../utils/studentAccountHelper");
+const institutionConfig = require("../config/institutionConfig");
 
 function studentRoutes(collections, helpers) {
   const router = express.Router();
-  const { studentsCollection, admissionCollection } = collections;
-  const { sanitizeYear } = helpers;
+  const {
+    studentsCollection,
+    admissionCollection,
+    usersCollection,
+    accountsCollection,
+  } = collections;
+  const {
+    sanitizeYear,
+    getAuthUser,
+    hashUserPassword,
+    bnToEnDigits,
+    escapeRegex,
+    buildStudentIdQuery,
+  } = helpers;
+  const adminOnly = requireAdmin(getAuthUser || (async () => null));
 
   /**
    * নির্দিষ্ট ক্লাস এবং স্ট্যাটাস অনুযায়ী শিক্ষার্থীদের তালিকা নিয়ে আসার API
@@ -401,12 +417,12 @@ function studentRoutes(collections, helpers) {
           "seatPlan.hallNo": cleanHallNo,
           "seatPlan.benchNo": cleanBenchNo,
           "seatPlan.seatNo": cleanSeatNo,
-          "seatPlan.academicYear": rawAcademicYear || cleanYear || "২০২৬",
+          "seatPlan.academicYear": rawAcademicYear || cleanYear || institutionConfig.academics.currentSessionBn,
           "seatPlan.examName": cleanExamName,
           hallNo: cleanHallNo,
           benchNo: cleanBenchNo,
           seatNo: cleanSeatNo,
-          academicYear: rawAcademicYear || cleanYear || "২০২৬",
+          academicYear: rawAcademicYear || cleanYear || institutionConfig.academics.currentSessionBn,
           examName: cleanExamName,
           updatedAt: new Date(),
         },
@@ -421,7 +437,7 @@ function studentRoutes(collections, helpers) {
           hallNo: cleanHallNo,
           benchNo: cleanBenchNo,
           seatNo: cleanSeatNo,
-          academicYear: rawAcademicYear || cleanYear || "২০২৬",
+          academicYear: rawAcademicYear || cleanYear || institutionConfig.academics.currentSessionBn,
           examName: cleanExamName,
         },
       });
@@ -629,12 +645,12 @@ function studentRoutes(collections, helpers) {
                 "seatPlan.hallNo": cleanHallNo,
                 "seatPlan.benchNo": cleanBenchNo,
                 "seatPlan.seatNo": cleanSeatNo,
-                "seatPlan.academicYear": rawYear || "২০২৬",
+                "seatPlan.academicYear": rawYear || institutionConfig.academics.currentSessionBn,
                 "seatPlan.examName": cleanExam,
                 hallNo: cleanHallNo,
                 benchNo: cleanBenchNo,
                 seatNo: cleanSeatNo,
-                academicYear: rawYear || "২০২৬",
+                academicYear: rawYear || institutionConfig.academics.currentSessionBn,
                 examName: cleanExam,
                 updatedAt: new Date(),
               },
@@ -716,7 +732,7 @@ function studentRoutes(collections, helpers) {
       if (updatedData.sessionYear) {
         updatedData.sessionYear = sanitizeYear(
           updatedData.sessionYear,
-          "২০২৬",
+          institutionConfig.academics.currentSessionBn,
         );
       }
 
@@ -985,6 +1001,375 @@ function studentRoutes(collections, helpers) {
       });
     }
   });
+
+  /**
+   * নির্দিষ্ট শিক্ষার্থীর পোর্টাল লগইন অ্যাকাউন্ট স্ট্যাটাস দেখার API (Admin Only)
+   * Endpoint: GET /api/admin/students/:studentId/portal-account
+   */
+  router.get(
+    "/api/admin/students/:studentId/portal-account",
+    adminOnly,
+    async (req, res) => {
+      try {
+        const cleanSid = bnToEnDigits(String(req.params.studentId || "").trim());
+        if (!cleanSid) {
+          return res.status(400).json({
+            success: false,
+            message: "শিক্ষার্থী আইডি প্রদান করুন।",
+          });
+        }
+
+        const studentQuery = buildStudentIdQuery(cleanSid);
+        const student = studentQuery
+          ? await studentsCollection.findOne({
+              $and: [{ status: { $ne: "Deleted" } }, studentQuery],
+            })
+          : null;
+
+        if (!student) {
+          return res.status(404).json({
+            success: false,
+            message: "শিক্ষার্থী পাওয়া যায়নি।",
+          });
+        }
+
+        const canonicalSid = bnToEnDigits(String(student.studentId || cleanSid).trim());
+        const linkedUser = await usersCollection.findOne({
+          $or: [
+            { studentId: canonicalSid },
+            { linkedStudentIds: canonicalSid },
+            { studentMongoId: String(student._id) },
+          ],
+        });
+
+        res.json({
+          success: true,
+          linked: Boolean(linkedUser),
+          student: {
+            _id: String(student._id),
+            studentId: canonicalSid,
+            name: student.studentNameBangla || student.studentNameEnglish || "",
+            fatherEmail: student.fatherEmail || "",
+            fatherMobile: student.fatherMobile || student.guardianMobile || "",
+          },
+          account: linkedUser
+            ? {
+                id: String(linkedUser._id),
+                name: linkedUser.name,
+                email: linkedUser.email,
+                role: linkedUser.role,
+                studentId: linkedUser.studentId || canonicalSid,
+                isBanned: Boolean(
+                  linkedUser.isBanned || linkedUser.status === "banned",
+                ),
+              }
+            : null,
+        });
+      } catch (error) {
+        console.error("GET student portal account error:", error);
+        res.status(500).json({
+          success: false,
+          message: "পোর্টাল অ্যাকাউন্ট তথ্য লোড করতে সমস্যা হয়েছে।",
+        });
+      }
+    },
+  );
+
+  /**
+   * শিক্ষার্থীর জন্য পোর্টাল লগইন অ্যাকাউন্ট তৈরি / পাসওয়ার্ড সেট বা আপডেট API (Admin Only)
+   * Endpoint: POST /api/admin/students/:studentId/portal-account
+   */
+  router.post(
+    "/api/admin/students/:studentId/portal-account",
+    adminOnly,
+    async (req, res) => {
+      try {
+        const cleanSid = bnToEnDigits(String(req.params.studentId || "").trim());
+        const { password, email, role = "student", name } = req.body || {};
+
+        if (!cleanSid) {
+          return res.status(400).json({
+            success: false,
+            message: "শিক্ষার্থী আইডি আবশ্যক।",
+          });
+        }
+
+        const studentQuery = buildStudentIdQuery(cleanSid);
+        const student = studentQuery
+          ? await studentsCollection.findOne({
+              $and: [{ status: { $ne: "Deleted" } }, studentQuery],
+            })
+          : null;
+
+        if (!student) {
+          return res.status(404).json({
+            success: false,
+            message: "শিক্ষার্থী পাওয়া যায়নি।",
+          });
+        }
+
+        const canonicalSid = bnToEnDigits(String(student.studentId || cleanSid).trim());
+        const allowedRole =
+          String(role || "student").toLowerCase() === "parent"
+            ? "parent"
+            : "student";
+
+        let existingUser = await usersCollection.findOne({
+          $or: [
+            { studentId: canonicalSid },
+            { linkedStudentIds: canonicalSid },
+            { studentMongoId: String(student._id) },
+          ],
+        });
+
+        const providedEmail = String(email || "").trim().toLowerCase();
+        if (!existingUser && providedEmail) {
+          existingUser = await usersCollection.findOne({
+            email: { $regex: new RegExp(`^${escapeRegex(providedEmail)}$`, "i") },
+          });
+        }
+
+        const effectivePassword =
+          password !== undefined && String(password).trim() !== ""
+            ? String(password)
+            : !existingUser
+              ? canonicalSid
+              : "";
+
+        const isDefaultIdPassword =
+          effectivePassword &&
+          bnToEnDigits(effectivePassword.trim()) === canonicalSid;
+
+        if (
+          effectivePassword &&
+          !isDefaultIdPassword &&
+          effectivePassword.length < 6
+        ) {
+          return res.status(400).json({
+            success: false,
+            message:
+              "পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে (অথবা ডিফল্ট শিক্ষার্থী আইডি ব্যবহার করুন)।",
+          });
+        }
+
+        const now = new Date();
+        const displayName =
+          String(name || "").trim() ||
+          student.studentNameBangla ||
+          student.studentNameEnglish ||
+          `শিক্ষার্থী ${canonicalSid}`;
+
+        let targetUserId;
+        let finalEmail;
+
+        if (existingUser) {
+          targetUserId = existingUser._id;
+          finalEmail = providedEmail || existingUser.email;
+
+          if (providedEmail && providedEmail !== String(existingUser.email || "").toLowerCase()) {
+            const emailConflict = await usersCollection.findOne({
+              email: { $regex: new RegExp(`^${escapeRegex(providedEmail)}$`, "i") },
+              _id: { $ne: existingUser._id },
+            });
+            if (emailConflict) {
+              return res.status(400).json({
+                success: false,
+                message: "এই ইমেইলটি ইতোমধ্যে অন্য একটি অ্যাকাউন্টে ব্যবহৃত হচ্ছে।",
+              });
+            }
+          }
+
+          const prevLinked = Array.isArray(existingUser.linkedStudentIds)
+            ? existingUser.linkedStudentIds
+            : [];
+          const nextLinked = prevLinked.includes(canonicalSid)
+            ? prevLinked
+            : [canonicalSid, ...prevLinked];
+
+          await usersCollection.updateOne(
+            { _id: existingUser._id },
+            {
+              $set: {
+                name: displayName,
+                email: finalEmail,
+                role: allowedRole,
+                studentId: canonicalSid,
+                studentMongoId: String(student._id),
+                linkedStudentIds: nextLinked,
+                updatedAt: now,
+              },
+            },
+          );
+        } else {
+          finalEmail =
+            providedEmail ||
+            `student.${canonicalSid}@${institutionConfig.contacts.portalEmailDomain}`;
+
+          const emailConflict = await usersCollection.findOne({
+            email: { $regex: new RegExp(`^${escapeRegex(finalEmail)}$`, "i") },
+          });
+          if (emailConflict) {
+            return res.status(400).json({
+              success: false,
+              message: "এই ইমেইলটি ইতোমধ্যে অন্য একটি অ্যাকাউন্টে ব্যবহৃত হচ্ছে।",
+            });
+          }
+
+          const insertRes = await usersCollection.insertOne({
+            name: displayName,
+            email: finalEmail,
+            emailVerified: true,
+            image: student.studentImage || "",
+            role: allowedRole,
+            permissions: [],
+            status: "active",
+            isBanned: false,
+            studentId: canonicalSid,
+            studentMongoId: String(student._id),
+            linkedStudentIds: [canonicalSid],
+            createdAt: now,
+            updatedAt: now,
+          });
+          targetUserId = insertRes.insertedId;
+        }
+
+        // পাসওয়ার্ড প্রদান করা হলে (বা নতুন অ্যাকাউন্ট হলে ডিফল্ট studentId) Better Auth `account` কালেকশনে scrypt হ্যাশ সংরক্ষণ
+        if (effectivePassword) {
+          const passwordToHash = isDefaultIdPassword
+            ? canonicalSid
+            : effectivePassword;
+          const hashedPassword = await hashUserPassword(passwordToHash);
+          const accUpdate = await accountsCollection.updateOne(
+            {
+              $or: [
+                { userId: targetUserId, providerId: "credential" },
+                { userId: String(targetUserId), providerId: "credential" },
+              ],
+            },
+            {
+              $set: {
+                password: hashedPassword,
+                updatedAt: now,
+              },
+            },
+          );
+
+          if (accUpdate.matchedCount === 0) {
+            await accountsCollection.insertOne({
+              userId: targetUserId,
+              accountId: String(targetUserId),
+              providerId: "credential",
+              password: hashedPassword,
+              createdAt: now,
+              updatedAt: now,
+            });
+          }
+
+          await usersCollection.updateOne(
+            { _id: targetUserId },
+            {
+              $set: {
+                mustChangePassword: Boolean(isDefaultIdPassword),
+                updatedAt: now,
+              },
+            },
+          );
+        }
+
+        res.status(existingUser ? 200 : 201).json({
+          success: true,
+          message: existingUser
+            ? "শিক্ষার্থীর পোর্টাল লগইন অ্যাকাউন্ট সফলভাবে আপডেট করা হয়েছে।"
+            : "শিক্ষার্থীর পোর্টাল লগইন অ্যাকাউন্ট সফলভাবে তৈরি করা হয়েছে।",
+          account: {
+            id: String(targetUserId),
+            studentId: canonicalSid,
+            email: finalEmail,
+            role: allowedRole,
+            name: displayName,
+          },
+        });
+      } catch (error) {
+        console.error("POST student portal account error:", error);
+        res.status(500).json({
+          success: false,
+          message: "পোর্টাল অ্যাকাউন্ট সংরক্ষণ করতে সমস্যা হয়েছে।",
+          error: error.message,
+        });
+      }
+    },
+  );
+
+  /**
+   * শিক্ষার্থীর পোর্টাল পাসওয়ার্ড এক ক্লিকে ডিফল্ট শিক্ষার্থী আইডিতে রিসেট API (Admin / Super Admin Only)
+   * Endpoint: POST /api/admin/students/:studentId/reset-password
+   */
+  router.post(
+    "/api/admin/students/:studentId/reset-password",
+    adminOnly,
+    async (req, res) => {
+      try {
+        const cleanSid = bnToEnDigits(String(req.params.studentId || "").trim());
+        if (!cleanSid) {
+          return res.status(400).json({
+            success: false,
+            message: "শিক্ষার্থী আইডি আবশ্যক।",
+          });
+        }
+
+        const studentQuery = buildStudentIdQuery(cleanSid);
+        const student = studentQuery
+          ? await studentsCollection.findOne({
+              $and: [{ status: { $ne: "Deleted" } }, studentQuery],
+            })
+          : null;
+
+        if (!student) {
+          return res.status(404).json({
+            success: false,
+            message: "শিক্ষার্থী পাওয়া যায়নি।",
+          });
+        }
+
+        const provisioned = await ensureStudentPortalAccount({
+          student,
+          collections,
+          helpers,
+          role: "student",
+          forceResetPasswordToDefault: true,
+        });
+
+        if (!provisioned?.user) {
+          return res.status(500).json({
+            success: false,
+            message: "পোর্টাল অ্যাকাউন্ট রিসেট করা সম্ভব হয়নি।",
+          });
+        }
+
+        return res.json({
+          success: true,
+          message: `শিক্ষার্থী (${provisioned.defaultPassword}) এর পাসওয়ার্ড সফলভাবে ডিফল্ট শিক্ষার্থী আইডি (${provisioned.defaultPassword})-এ রিসেট করা হয়েছে।`,
+          studentId: provisioned.defaultPassword,
+          defaultPassword: provisioned.defaultPassword,
+          account: {
+            id: String(provisioned.user._id),
+            name: provisioned.user.name,
+            email: provisioned.user.email,
+            role: provisioned.user.role,
+            studentId: provisioned.defaultPassword,
+            mustChangePassword: true,
+          },
+        });
+      } catch (error) {
+        console.error("POST student reset password error:", error);
+        return res.status(500).json({
+          success: false,
+          message: "পাসওয়ার্ড রিসেট করতে সমস্যা হয়েছে।",
+          error: error.message,
+        });
+      }
+    },
+  );
 
   return router;
 }

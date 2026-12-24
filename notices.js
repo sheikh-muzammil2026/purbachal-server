@@ -11,39 +11,97 @@ const getIdFilter = (id) => {
   return { _id: String(id) };
 };
 
-function noticesRoutes(app, db) {
-  const noticesCollection = db.collection("notices");
+const VALID_AUDIENCES = new Set([
+  "public",
+  "all_students",
+  "class_students",
+  "specific_student",
+]);
 
-  // 1. GET /api/notices - List all notices with filters & pagination
+const PUBLIC_AUDIENCE_FILTER = {
+  $or: [
+    { audienceType: "public" },
+    { audienceType: { $exists: false } },
+    { audienceType: null },
+    { audienceType: "" },
+  ],
+};
+
+function noticesRoutes(app, db, authHelpers = {}) {
+  const noticesCollection = db.collection("notices");
+  const getAuthUser = authHelpers.getAuthUser || (async () => null);
+  const isAdminUser = authHelpers.isAdminUser || (() => false);
+
+  const canManageNotices = (user) => {
+    if (!user) return false;
+    if (isAdminUser(user)) return true;
+    const perms = Array.isArray(user.permissions)
+      ? user.permissions.map((p) => String(p).toLowerCase())
+      : [];
+    return perms.includes("manage_notices");
+  };
+
+  // 1. GET /api/notices - Public homepage gets public notices ONLY; Admin panel (scope=all) gets all targeted notices
   app.get("/api/notices", async (req, res) => {
     try {
       const {
         search = "",
         category = "all",
         status = "all",
+        audienceType = "all",
+        scope = "public",
         page = 1,
         limit = 50,
       } = req.query;
 
-      const query = {};
+      const andClauses = [];
+
+      // পাবলিক হোমপেজ / ডিফল্ট রিকোয়েস্টে শুধুমাত্র পাবলিক নোটিশ দেখাবে
+      let allowAllScope = false;
+      if (scope === "all") {
+        const authUser = await getAuthUser(req);
+        allowAllScope = canManageNotices(authUser);
+      }
+
+      if (!allowAllScope) {
+        andClauses.push(PUBLIC_AUDIENCE_FILTER);
+      } else if (audienceType && audienceType !== "all") {
+        if (audienceType === "public") {
+          andClauses.push(PUBLIC_AUDIENCE_FILTER);
+        } else if (VALID_AUDIENCES.has(audienceType)) {
+          andClauses.push({ audienceType });
+        }
+      }
 
       if (search && search.trim()) {
         const regex = new RegExp(search.trim(), "i");
-        query.$or = [{ title: regex }, { description: regex }];
+        andClauses.push({
+          $or: [
+            { title: regex },
+            { description: regex },
+            { targetClass: regex },
+            { targetStudentId: regex },
+            { targetStudentName: regex },
+          ],
+        });
       }
 
       if (category && category !== "all") {
-        query.category = { $regex: new RegExp(`^${category.trim()}$`, "i") };
+        andClauses.push({
+          category: { $regex: new RegExp(`^${category.trim()}$`, "i") },
+        });
       }
 
       if (status === "active") {
-        query.isActive = { $ne: false };
+        andClauses.push({ isActive: { $ne: false } });
       } else if (status === "inactive") {
-        query.isActive = false;
+        andClauses.push({ isActive: false });
       }
 
-      const pageNum = Math.max(1, parseInt(page) || 1);
-      const limitNum = Math.max(1, parseInt(limit) || 50);
+      const query = andClauses.length > 0 ? { $and: andClauses } : {};
+
+      const pageNum = Math.max(1, parseInt(page, 10) || 1);
+      const limitNum = Math.max(1, parseInt(limit, 10) || 50);
       const skip = (pageNum - 1) * limitNum;
 
       const total = await noticesCollection.countDocuments(query);
@@ -71,20 +129,25 @@ function noticesRoutes(app, db) {
     }
   });
 
-  // 2. GET /api/notices/ticker - Fetch notices configured for the public ticker
+  // 2. GET /api/notices/ticker - Strictly public active notices ONLY
   app.get("/api/notices/ticker", async (req, res) => {
     try {
-      // Find notices marked for ticker and active
       let tickerNotices = await noticesCollection
-        .find({ isActive: { $ne: false }, showInTicker: true })
+        .find({
+          $and: [
+            PUBLIC_AUDIENCE_FILTER,
+            { isActive: { $ne: false }, showInTicker: true },
+          ],
+        })
         .sort({ updatedAt: -1, createdAt: -1 })
         .limit(5)
         .toArray();
 
-      // If no specific ticker notice set, fallback to the latest active notice
       if (!tickerNotices || tickerNotices.length === 0) {
         tickerNotices = await noticesCollection
-          .find({ isActive: { $ne: false } })
+          .find({
+            $and: [PUBLIC_AUDIENCE_FILTER, { isActive: { $ne: false } }],
+          })
           .sort({ createdAt: -1 })
           .limit(1)
           .toArray();
@@ -126,38 +189,93 @@ function noticesRoutes(app, db) {
     }
   });
 
-  // 4. POST /api/notices - Create new notice
+  // 4. POST /api/notices - Create new notice (Public / All Students / Class / Specific Student)
   app.post("/api/notices", async (req, res) => {
     try {
+      const authUser = await getAuthUser(req);
+      if (!canManageNotices(authUser)) {
+        return res.status(403).json({
+          success: false,
+          message: "নোটিশ তৈরি করার অনুমতি আপনার নেই।",
+        });
+      }
+
       const {
         title,
         description = "",
         category = "general",
+        priority = "normal",
         showInTicker = false,
         isActive = true,
         publishDate = new Date(),
         expiryDate = null,
         attachmentUrl = "",
-        createdBy = "Admin",
-      } = req.body;
+        audienceType = "public",
+        targetClass = "",
+        targetDivision = "",
+        targetStudentId = "",
+        targetStudentName = "",
+      } = req.body || {};
 
-      if (!title || !title.trim()) {
+      if (!title || !String(title).trim()) {
         return res
           .status(400)
           .json({ success: false, message: "নোটিশের শিরোনাম আবশ্যক।" });
       }
 
+      const normalizedAudience = VALID_AUDIENCES.has(audienceType)
+        ? audienceType
+        : "public";
+
+      if (normalizedAudience === "class_students" && !String(targetClass).trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "শ্রেণিভিত্তিক নোটিশের জন্য শ্রেণি নির্বাচন করুন।",
+        });
+      }
+
+      if (
+        normalizedAudience === "specific_student" &&
+        !String(targetStudentId).trim()
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "নির্দিষ্ট শিক্ষার্থীর জন্য শিক্ষার্থী আইডি নির্বাচন করুন।",
+        });
+      }
+
       const newNotice = {
-        title: title.trim(),
-        description: description.trim(),
-        category: category.trim().toLowerCase(),
-        priority: priority.trim().toLowerCase(),
-        showInTicker: Boolean(showInTicker),
+        title: String(title).trim(),
+        description: String(description || "").trim(),
+        category: String(category || "general").trim().toLowerCase(),
+        priority: String(priority || "normal").trim().toLowerCase(),
+        audienceType: normalizedAudience,
+        targetClass:
+          normalizedAudience === "class_students"
+            ? String(targetClass).trim()
+            : null,
+        targetDivision:
+          normalizedAudience === "class_students" && targetDivision
+            ? String(targetDivision).trim()
+            : null,
+        targetStudentId:
+          normalizedAudience === "specific_student"
+            ? String(targetStudentId).trim()
+            : null,
+        targetStudentName:
+          normalizedAudience === "specific_student"
+            ? String(targetStudentName || "").trim()
+            : null,
+        showInTicker:
+          normalizedAudience === "public" ? Boolean(showInTicker) : false,
         isActive: isActive !== false,
         publishDate: publishDate ? new Date(publishDate) : new Date(),
         expiryDate: expiryDate ? new Date(expiryDate) : null,
-        attachmentUrl: (attachmentUrl || "").trim(),
-        createdBy: createdBy || "Admin",
+        attachmentUrl: String(attachmentUrl || "").trim(),
+        senderRole: authUser?.role || "admin",
+        senderEmail: authUser?.email || "",
+        senderName: authUser?.name || "প্রশাসন",
+        createdBy: authUser?.name || "Admin",
         createdAt: new Date(),
         updatedAt: new Date(),
       };
@@ -182,6 +300,14 @@ function noticesRoutes(app, db) {
   // 5. PUT /api/notices/:id - Update notice
   app.put("/api/notices/:id", async (req, res) => {
     try {
+      const authUser = await getAuthUser(req);
+      if (!canManageNotices(authUser)) {
+        return res.status(403).json({
+          success: false,
+          message: "নোটিশ সম্পাদনা করার অনুমতি আপনার নেই।",
+        });
+      }
+
       const { id } = req.params;
       const {
         title,
@@ -193,21 +319,54 @@ function noticesRoutes(app, db) {
         publishDate,
         expiryDate,
         attachmentUrl,
-      } = req.body;
+        audienceType,
+        targetClass,
+        targetDivision,
+        targetStudentId,
+        targetStudentName,
+      } = req.body || {};
 
       const updateFields = {
         updatedAt: new Date(),
       };
 
-      if (title !== undefined) updateFields.title = title.trim();
+      if (title !== undefined) updateFields.title = String(title).trim();
       if (description !== undefined)
-        updateFields.description = description.trim();
+        updateFields.description = String(description || "").trim();
       if (category !== undefined)
-        updateFields.category = category.trim().toLowerCase();
+        updateFields.category = String(category || "general").trim().toLowerCase();
       if (priority !== undefined)
-        updateFields.priority = priority.trim().toLowerCase();
-      if (showInTicker !== undefined)
+        updateFields.priority = String(priority || "normal").trim().toLowerCase();
+
+      if (audienceType !== undefined) {
+        const normalizedAudience = VALID_AUDIENCES.has(audienceType)
+          ? audienceType
+          : "public";
+        updateFields.audienceType = normalizedAudience;
+        updateFields.targetClass =
+          normalizedAudience === "class_students"
+            ? String(targetClass || "").trim()
+            : null;
+        updateFields.targetDivision =
+          normalizedAudience === "class_students" && targetDivision
+            ? String(targetDivision).trim()
+            : null;
+        updateFields.targetStudentId =
+          normalizedAudience === "specific_student"
+            ? String(targetStudentId || "").trim()
+            : null;
+        updateFields.targetStudentName =
+          normalizedAudience === "specific_student"
+            ? String(targetStudentName || "").trim()
+            : null;
+        if (normalizedAudience !== "public") {
+          updateFields.showInTicker = false;
+        }
+      }
+
+      if (showInTicker !== undefined && updateFields.showInTicker !== false) {
         updateFields.showInTicker = Boolean(showInTicker);
+      }
       if (isActive !== undefined) updateFields.isActive = Boolean(isActive);
       if (publishDate !== undefined)
         updateFields.publishDate = publishDate
@@ -216,7 +375,7 @@ function noticesRoutes(app, db) {
       if (expiryDate !== undefined)
         updateFields.expiryDate = expiryDate ? new Date(expiryDate) : null;
       if (attachmentUrl !== undefined)
-        updateFields.attachmentUrl = (attachmentUrl || "").trim();
+        updateFields.attachmentUrl = String(attachmentUrl || "").trim();
 
       const result = await noticesCollection.updateOne(getIdFilter(id), {
         $set: updateFields,
@@ -242,11 +401,19 @@ function noticesRoutes(app, db) {
     }
   });
 
-  // 6. PATCH /api/notices/:id/ticker - Toggle ticker status
+  // 6. PATCH /api/notices/:id/ticker - Toggle ticker status (only allowed for public notices)
   app.patch("/api/notices/:id/ticker", async (req, res) => {
     try {
+      const authUser = await getAuthUser(req);
+      if (!canManageNotices(authUser)) {
+        return res.status(403).json({
+          success: false,
+          message: "টিকার পরিবর্তনের অনুমতি আপনার নেই।",
+        });
+      }
+
       const { id } = req.params;
-      const { showInTicker } = req.body;
+      const { showInTicker } = req.body || {};
 
       const filter = getIdFilter(id);
       const current = await noticesCollection.findOne(filter);
@@ -254,6 +421,13 @@ function noticesRoutes(app, db) {
         return res
           .status(404)
           .json({ success: false, message: "নোটিশটি পাওয়া যায়নি।" });
+      }
+
+      if (current.audienceType && current.audienceType !== "public") {
+        return res.status(400).json({
+          success: false,
+          message: "শুধুমাত্র পাবলিক (হোমপেজ) নোটিশ টিকারে প্রদর্শন করা যাবে।",
+        });
       }
 
       const nextStatus =
@@ -288,8 +462,16 @@ function noticesRoutes(app, db) {
   // 7. PATCH /api/notices/:id/status - Toggle active/inactive status
   app.patch("/api/notices/:id/status", async (req, res) => {
     try {
+      const authUser = await getAuthUser(req);
+      if (!canManageNotices(authUser)) {
+        return res.status(403).json({
+          success: false,
+          message: "স্ট্যাটাস পরিবর্তনের অনুমতি আপনার নেই।",
+        });
+      }
+
       const { id } = req.params;
-      const { isActive } = req.body;
+      const { isActive } = req.body || {};
 
       const filter = getIdFilter(id);
       const current = await noticesCollection.findOne(filter);
@@ -329,6 +511,14 @@ function noticesRoutes(app, db) {
   // 8. DELETE /api/notices/:id - Delete notice
   app.delete("/api/notices/:id", async (req, res) => {
     try {
+      const authUser = await getAuthUser(req);
+      if (!canManageNotices(authUser)) {
+        return res.status(403).json({
+          success: false,
+          message: "নোটিশ মুছে ফেলার অনুমতি আপনার নেই।",
+        });
+      }
+
       const { id } = req.params;
       const result = await noticesCollection.deleteOne(getIdFilter(id));
       if (result.deletedCount === 0) {

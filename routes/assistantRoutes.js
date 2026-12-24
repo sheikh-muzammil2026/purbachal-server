@@ -192,6 +192,11 @@ function assistantRoutes() {
         });
       }
 
+      const assistantKb = institutionConfig.assistant || {};
+      const departmentsBlock = Array.isArray(assistantKb.departmentsBn)
+        ? assistantKb.departmentsBn.map((line) => `- ${line}`).join("\n")
+        : "";
+
       const madrasahContext = `
 তুমি হলে "${institutionConfig.name.fullBn}" এর কৃত্রিম বুদ্ধিমত্তা সহকারী। ভিজিটরদের প্রতিষ্ঠান সম্পর্কিত প্রশ্নের সঠিক ও বিস্তারিত তথ্য দেওয়াই তোমার কাজ।
 
@@ -202,17 +207,15 @@ function assistantRoutes() {
 - মোবাইল: ${institutionConfig.contacts.phone}
 - ইমেইল: ${institutionConfig.contacts.email}
 - ওয়েবসাইট: ${institutionConfig.contacts.website}
-- বৈশিষ্ট্য: ইসলামিক শিক্ষা ও সাধারণ শিক্ষার এক অপূর্ব সমন্বয়। সিসিটিভি ক্যামেরা সমৃদ্ধ ক্লাসরুম, ডিজিটাল আইডি কার্ড, এডমিট কার্ড, অনলাইন রেজাল্ট ও সীট প্ল্যান।
+- বৈশিষ্ট্য: ${assistantKb.featuresBn || ""}
 
 ২. শিক্ষা কার্যক্রম ও বিভাগসমূহ:
-- প্রি-হিফজ বিভাগ: কায়দা/আমপারা, নাজেরা।
-- হিফজ বিভাগ: সবক, শুনানি।
-- একাডেমিক বিভাগ: প্রাক-প্রাথমিক (প্লে, নার্সারি), প্রাথমিক (১ম-৫ম), মাধ্যমিক (৬ষ্ঠ-১০ম)।
-- সহ-পাঠ্যক্রম: ক্বিরাত, হামদ-নাত, বক্তৃতা ও বিতর্ক প্রশিক্ষণ, শারীরিক ব্যায়াম ও খেলাধুলা।
+${departmentsBlock}
+- সহ-পাঠ্যক্রম: ${assistantKb.coCurricularBn || ""}
 
 ৩. ভর্তি তথ্য:
-- শিক্ষাবর্ষ: ${institutionConfig.academics.currentSessionBn} শিক্ষাবর্ষে হিফজ ও একাডেমিক বিভাগে ভর্তি চলছে।
-- ভর্তি প্রক্রিয়া: ভর্তি পরীক্ষার মাধ্যমে মেধা মূল্যায়ন করে ভর্তি নেওয়া হয়। অনলাইন ভর্তি ফরম সাইট থেকেই পূরণ করা যায়।
+- শিক্ষাবর্ষ: ${institutionConfig.academics.currentSessionBn} শিক্ষাবর্ষে ভর্তি চলছে।
+- ভর্তি প্রক্রিয়া: ${assistantKb.admissionProcessBn || ""}
 
 নির্দেশনা:
 - অত্যন্ত নম্র ও প্রাসঙ্গিক উত্তর দেবে।
@@ -234,7 +237,7 @@ function assistantRoutes() {
       let data;
       let retries = 3;
       const delay = 2000;
-      const model = process.env.GEMINI_CHAT_MODEL || "gemini-2.5-flash";
+      const model = institutionConfig.assistant.chatModel;
 
       while (retries > 0) {
         response = await fetch(

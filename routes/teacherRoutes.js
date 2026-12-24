@@ -1,6 +1,7 @@
 const express = require("express");
 const institutionConfig = require("../config/institutionConfig");
 const { ObjectId } = require("mongodb");
+const { requireAuth } = require("../middleware/authMiddleware");
 const {
   isWithinMadrasaGeofence,
   isValidDateStr,
@@ -36,8 +37,12 @@ const {
   findPreviousUnresolvedAbsences,
   buildMonthlyTeacherSheets,
 } = require("../utils/teacherAttendanceService");
+const {
+  toEnglishDigits,
+  validateLeaveApplicationForAttendance,
+} = require("../utils/leaveSummaryHelper");
 
-function teacherRoutes(collections) {
+function teacherRoutes(collections, authHelpers = {}) {
   const router = express.Router();
   const {
     teachersCollection,
@@ -45,14 +50,21 @@ function teacherRoutes(collections) {
     usersCollection,
     offDaysCollection,
     teacherLeavesCollection,
+    leaveApplicationsCollection,
   } = collections;
+  const getAuthUser = authHelpers?.getAuthUser;
 
   function normalizeDesignation(rawDesignation = "") {
     const d = String(rawDesignation || "").trim();
     const lower = d.toLowerCase();
     if (lower === "residential_teacher") return "আবাসিক শিক্ষক";
     if (lower === "hifz_teacher") return "হিফজ শিক্ষক";
-    if (lower === "teacher" || lower === "admin" || lower === "superadmin") {
+    if (
+      lower === "teacher" ||
+      lower === "admin" ||
+      lower === "superadmin" ||
+      lower === "super_admin"
+    ) {
       return "অনাবাসিক শিক্ষক";
     }
     return d || "শিক্ষক";
@@ -202,6 +214,93 @@ function teacherRoutes(collections) {
   });
 
   /**
+   * Strict self-only endpoint for a logged-in teacher to fetch their own ID card data.
+   * Ignores all query/param overrides and strictly derives identity from req.authUser.
+   * Endpoint: GET /api/teacher/my-id-card
+   */
+  const requireTeacherAuth = getAuthUser
+    ? requireAuth(getAuthUser)
+    : (req, res) =>
+        res.status(401).json({
+          success: false,
+          message: "অননুমোদিত অনুরোধ। অনুগ্রহ করে লগইন করুন।",
+        });
+
+  router.get("/api/teacher/my-id-card", requireTeacherAuth, async (req, res) => {
+    try {
+      const authUser = req.authUser;
+      const cleanEmail = String(authUser?.email || "").trim().toLowerCase();
+      const authTeacherId = String(authUser?.teacherId || "").trim();
+
+      if (!cleanEmail && !authTeacherId) {
+        return res.status(401).json({
+          success: false,
+          message: "অননুমোদিত অনুরোধ। অনুগ্রহ করে লগইন করুন।",
+        });
+      }
+
+      const orFilters = [];
+      if (cleanEmail) {
+        const escapedEmail = cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        orFilters.push({ email: { $regex: new RegExp(`^${escapedEmail}$`, "i") } });
+      }
+      if (authTeacherId) {
+        orFilters.push({ teacherId: authTeacherId });
+      }
+
+      const teacher = await teachersCollection.findOne({ $or: orFilters });
+
+      if (!teacher) {
+        return res.status(404).json({
+          success: false,
+          notLinked: true,
+          message:
+            "আপনার শিক্ষক প্রোফাইলটি এখনও সিস্টেমে যুক্ত করা হয়নি। আইডি কার্ড পেতে অনুগ্রহ করে প্রশাসনিক দফতরে যোগাযোগ করুন।",
+        });
+      }
+
+      const resolvedPhoto =
+        teacher.profileImage ||
+        teacher.photo ||
+        teacher.image ||
+        authUser?.image ||
+        "";
+
+      const resolvedTeacherId =
+        String(teacher.teacherId || teacher.idNo || authTeacherId || "").trim() ||
+        "";
+
+      return res.status(200).json({
+        success: true,
+        data: {
+          _id: teacher._id,
+          fullName: teacher.fullName || teacher.name || authUser?.name || "",
+          name: teacher.name || teacher.fullName || authUser?.name || "",
+          designation: normalizeDesignation(
+            teacher.designation || authUser?.designation || "শিক্ষক",
+          ),
+          teacherId: resolvedTeacherId,
+          idNo: resolvedTeacherId,
+          phone: teacher.phone || teacher.mobile || "",
+          dateOfBirth: teacher.dateOfBirth || teacher.dob || "",
+          bloodGroup: teacher.bloodGroup || teacher.blood || "",
+          profileImage: resolvedPhoto,
+          image: resolvedPhoto,
+          userImage: authUser?.image || "",
+          joiningDate: teacher.joiningDate || "",
+          status: teacher.status || "active",
+        },
+      });
+    } catch (error) {
+      console.error("Fetch teacher my-id-card error:", error);
+      return res.status(500).json({
+        success: false,
+        message: "আইডি কার্ডের তথ্য লোড করতে সার্ভারে সমস্যা হয়েছে।",
+      });
+    }
+  });
+
+  /**
    * শিক্ষকের প্রোফাইল তথ্য আনা (GET)
    * Endpoint: GET /api/teacher/profile/:email
    */
@@ -247,7 +346,7 @@ function teacherRoutes(collections) {
         teacherUsers = await usersCollection
           .find({
             $or: [
-              { role: { $regex: /^(teacher|residential_teacher|hifz_teacher|admin|superadmin)$/i } },
+              { role: { $regex: /^(teacher|residential_teacher|hifz_teacher|admin|superadmin|super_admin)$/i } },
               { permissions: "teacher" },
             ],
           })
@@ -1088,29 +1187,29 @@ function teacherRoutes(collections) {
         });
       }
 
-      const applicationNo = String(body.applicationNo || "").trim();
-      const approvedDays = parseInt(body.approvedDays ?? "0", 10);
-      const unapprovedDays = parseInt(body.unapprovedDays ?? "0", 10);
-      const remarks = String(body.remarks || body.reason || "").trim();
+      const applicationNo = toEnglishDigits(
+        String(body.applicationNo || "").trim(),
+      );
 
-      if (!applicationNo) {
-        return res.status(400).json({
+      // Strict DB verification against the teacher's next unused approved application_no
+      const appCheck = await validateLeaveApplicationForAttendance({
+        leaveApplicationsCollection,
+        teacherEmail: user.email,
+        applicationNo,
+      });
+
+      if (!appCheck.valid) {
+        return res.status(appCheck.statusCode || 400).json({
           success: false,
-          message: "ছুটির আবেদন নম্বর (Application No.) প্রদান করা বাধ্যতামূলক।",
+          message: appCheck.message,
+          expectedApplicationNo: appCheck.expectedApplicationNo || null,
         });
       }
 
-      if (
-        !Number.isFinite(approvedDays) ||
-        approvedDays < 0 ||
-        !Number.isFinite(unapprovedDays) ||
-        unapprovedDays < 0
-      ) {
-        return res.status(400).json({
-          success: false,
-          message: "অনুমোদিত ও অননুমোদিত দিন সংখ্যা ঋণাত্মক হতে পারবে না।",
-        });
-      }
+      const verifiedApp = appCheck.application;
+      const remarks = String(
+        verifiedApp.reason || verifiedApp.adminRemarks || "",
+      ).trim();
 
       const category = getTeacherCategory(user.designation);
       const { dateStr: todayStr } = getDhakaTime();
@@ -1137,27 +1236,27 @@ function teacherRoutes(collections) {
       }
 
       const missingDates = absenceStatus.missingDates;
-      if (approvedDays + unapprovedDays !== missingDates.length) {
-        return res.status(400).json({
-          success: false,
-          message: `অনুমোদিত দিন (${approvedDays}) + অননুমোদিত দিন (${unapprovedDays}) এর যোগফল অবশ্যই অনুপস্থিত মোট দিন (${missingDates.length})-এর সমান হতে হবে।`,
-          missingDates,
-          missingCount: missingDates.length,
-        });
-      }
+      // Derive approved & unapproved day counts strictly from the verified DB application
+      const dbApprovedRaw = Math.max(
+        0,
+        Number(verifiedApp.approvedDays ?? verifiedApp.totalDays ?? 0),
+      );
+      const approvedDays = Math.min(dbApprovedRaw, missingDates.length);
+      const unapprovedDays = Math.max(0, missingDates.length - approvedDays);
 
       const leaveDates = missingDates.slice(0, approvedDays);
       const absentDates = missingDates.slice(approvedDays);
 
       const now = new Date();
       const resolutionDoc = {
+        leaveApplicationId: verifiedApp._id,
         teacherEmail: user.email,
         teacherName: user.name,
         teacherId: user.id,
         teacherDesignation: user.designation,
         category,
         leaveType: "absence_resolution",
-        applicationNo,
+        applicationNo: verifiedApp.application_no,
         approvedDays,
         unapprovedDays,
         startDate: missingDates[0],
@@ -1172,6 +1271,21 @@ function teacherRoutes(collections) {
 
       const insertRes = await teacherLeavesCollection.insertOne(resolutionDoc);
       const resolutionIdStr = insertRes.insertedId.toString();
+
+      // Mark the approved leave application as consumed in attendance
+      if (leaveApplicationsCollection && ObjectId.isValid(verifiedApp._id)) {
+        await leaveApplicationsCollection.updateOne(
+          { _id: new ObjectId(verifiedApp._id) },
+          {
+            $set: {
+              isUsedInAttendance: true,
+              usedInAttendanceAt: now,
+              attendanceResolutionId: resolutionIdStr,
+              updatedAt: now,
+            },
+          },
+        );
+      }
 
       // Mark approved days as LEAVE
       for (const dt of leaveDates) {

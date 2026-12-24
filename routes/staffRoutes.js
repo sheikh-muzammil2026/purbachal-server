@@ -10,6 +10,7 @@ const {
   MADRASA_LOCATION,
 } = require("../utils/attendanceConfig");
 const { getOffDayForDate, getOffDaysMapForMonth } = require("../utils/offDayHelpers");
+const { evaluateStaffMonthAttendance } = require("../utils/salaryDeductionHelper");
 const institutionConfig = require("../config/institutionConfig");
 
 function staffRoutes(collections, authHelpers, database) {
@@ -19,6 +20,7 @@ function staffRoutes(collections, authHelpers, database) {
     staffAttendanceCollection,
     usersCollection,
     offDaysCollection,
+    noticesCollection,
   } = collections;
 
   // Helper to resolve staff user from request
@@ -215,7 +217,15 @@ function staffRoutes(collections, authHelpers, database) {
         });
       }
 
-      const { dateStr: todayStr } = getDhakaTime();
+      const dhakaNow = getDhakaTime();
+      const todayStr = dhakaNow.dateStr;
+
+      const reqYear =
+        parseInt(String(req.query.year || "").trim(), 10) || dhakaNow.year;
+      const reqMonth =
+        parseInt(String(req.query.month || "").trim(), 10) || dhakaNow.month;
+      const safeMonth = Math.min(12, Math.max(1, reqMonth));
+      const targetMonth = `${reqYear}-${String(safeMonth).padStart(2, "0")}`;
 
       const attendanceFilter = {
         $or: [
@@ -231,11 +241,6 @@ function staffRoutes(collections, authHelpers, database) {
         ],
       };
 
-      const todayAttendance = staffAttendanceCollection
-        ? await staffAttendanceCollection.findOne(attendanceFilter)
-        : null;
-
-      const currentMonth = todayStr.substring(0, 7);
       const monthlyFilter = {
         $or: [
           ...(user.email
@@ -243,24 +248,53 @@ function staffRoutes(collections, authHelpers, database) {
             : []),
           ...(user.staffId ? [{ staffId: user.staffId }] : []),
         ],
-        date: { $regex: `^${currentMonth}` },
+        date: { $regex: `^${targetMonth}` },
       };
 
-      const monthlyLogs = staffAttendanceCollection
-        ? await staffAttendanceCollection.find(monthlyFilter).toArray()
-        : [];
+      const activeNoticesCol =
+        noticesCollection || (database ? database.collection("notices") : null);
 
-      const presentDays = monthlyLogs.filter((l) => !!l.checkInTime).length;
-      const onTimeDays = monthlyLogs.filter(
-        (l) => l.checkInStatus === "On Time",
-      ).length;
-      let totalMinutesWorked = 0;
-      monthlyLogs.forEach((l) => {
-        if (typeof l.durationMinutes === "number")
-          totalMinutesWorked += l.durationMinutes;
-      });
+      const [todayAttendance, monthlyLogs, offDaysMap, recentNotices] =
+        await Promise.all([
+          staffAttendanceCollection
+            ? staffAttendanceCollection.findOne(attendanceFilter)
+            : Promise.resolve(null),
+          staffAttendanceCollection
+            ? staffAttendanceCollection
+                .find(monthlyFilter)
+                .sort({ date: -1 })
+                .toArray()
+            : Promise.resolve([]),
+          offDaysCollection
+            ? getOffDaysMapForMonth(offDaysCollection, targetMonth)
+            : Promise.resolve(new Map()),
+          activeNoticesCol
+            ? activeNoticesCol
+                .find({
+                  $or: [
+                    { audienceType: { $exists: false } },
+                    { audienceType: "public" },
+                    { audienceType: "staff" },
+                  ],
+                })
+                .sort({ createdAt: -1, date: -1 })
+                .limit(5)
+                .toArray()
+                .catch(() => [])
+            : Promise.resolve([]),
+        ]);
 
       const profileData = user.staffProfile || {};
+      const salarySummary = evaluateStaffMonthAttendance({
+        logs: monthlyLogs,
+        yearNum: reqYear,
+        monthNum: safeMonth,
+        todayStr,
+        offDaysMap,
+        joiningDate: profileData.joiningDate || "",
+        profileDoc: profileData,
+      });
+
       res.status(200).json({
         success: true,
         profile: {
@@ -309,15 +343,28 @@ function staffRoutes(collections, authHelpers, database) {
           status: profileData.status || "active",
         },
         stats: {
-          month: currentMonth,
-          presentDays,
-          onTimeDays,
-          totalHoursWorked: Math.round((totalMinutesWorked / 60) * 10) / 10,
-          onTimeRate:
-            presentDays > 0
-              ? Math.round((onTimeDays / presentDays) * 100)
-              : 100,
+          month: targetMonth,
+          totalWorkingDays: salarySummary.totalWorkingDays,
+          presentDays: salarySummary.presentDays,
+          onTimeDays: salarySummary.onTimeDays,
+          absentDays: salarySummary.absentDays,
+          lateDays: salarySummary.lateDays,
+          lateConvertedAbsents: salarySummary.lateConvertedAbsents,
+          effectiveAbsentDays: salarySummary.effectiveAbsentDays,
+          approvedLeaveDays: salarySummary.approvedLeaveDays,
+          totalHoursWorked: salarySummary.totalHoursWorked,
+          onTimeRate: salarySummary.onTimeRate,
         },
+        salarySummary,
+        recentAttendanceLogs: monthlyLogs.slice(0, 10),
+        recentNotices: recentNotices.map((n) => ({
+          id: n._id ? String(n._id) : "",
+          title: n.title || "",
+          description: n.description || n.content || "",
+          category: n.category || "general",
+          date: n.date || n.createdAt || null,
+          fileUrl: n.fileUrl || n.attachmentUrl || "",
+        })),
         todayAttendance: todayAttendance || null,
       });
     } catch (error) {
@@ -325,6 +372,88 @@ function staffRoutes(collections, authHelpers, database) {
       res.status(500).json({
         success: false,
         message: "স্টাফ প্রোফাইল লোড করতে ব্যর্থ হয়েছে।",
+        error: error.message,
+      });
+    }
+  });
+
+  /**
+   * 2.0.1 GET /api/staff/salary?month=MM&year=YYYY
+   * Dedicated live monthly salary & attendance deduction payslip API for logged-in Staff
+   */
+  router.get("/api/staff/salary", async (req, res) => {
+    try {
+      const user = await getStaffUser(req);
+      if (!user) {
+        return res.status(401).json({
+          success: false,
+          message: "স্টাফ তথ্য পাওয়া যায়নি। অনুগ্রহ করে লগইন করুন।",
+        });
+      }
+
+      const dhakaNow = getDhakaTime();
+      const todayStr = dhakaNow.dateStr;
+      const yearNum =
+        parseInt(String(req.query.year || "").trim(), 10) || dhakaNow.year;
+      const monthNum =
+        parseInt(String(req.query.month || "").trim(), 10) || dhakaNow.month;
+      const safeMonth = Math.min(12, Math.max(1, monthNum));
+      const monthKey = `${yearNum}-${String(safeMonth).padStart(2, "0")}`;
+
+      const staffFilterOr = [
+        ...(user.email
+          ? [{ staffEmail: { $regex: new RegExp(`^${user.email}$`, "i") } }]
+          : []),
+        ...(user.staffId ? [{ staffId: user.staffId }] : []),
+      ];
+
+      const [monthlyLogs, offDaysMap] = await Promise.all([
+        staffAttendanceCollection && staffFilterOr.length > 0
+          ? staffAttendanceCollection
+              .find({
+                $or: staffFilterOr,
+                date: { $regex: `^${monthKey}-` },
+              })
+              .sort({ date: 1 })
+              .toArray()
+          : Promise.resolve([]),
+        offDaysCollection
+          ? getOffDaysMapForMonth(offDaysCollection, monthKey)
+          : Promise.resolve(new Map()),
+      ]);
+
+      const profileData = user.staffProfile || {};
+      const salary = evaluateStaffMonthAttendance({
+        logs: monthlyLogs,
+        yearNum,
+        monthNum: safeMonth,
+        todayStr,
+        offDaysMap,
+        joiningDate: profileData.joiningDate || "",
+        profileDoc: profileData,
+      });
+
+      return res.status(200).json({
+        success: true,
+        staff: {
+          id: user.id,
+          fullName: profileData.fullName || user.name || "",
+          nameEnglish: profileData.nameEnglish || "",
+          staffId: profileData.staffId || user.staffId || "",
+          designation: profileData.designation || user.designation || "স্টাফ",
+          department: profileData.department || "সাধারণ প্রশাসন",
+          email: user.email || "",
+          phone: profileData.phone || "",
+          joiningDate: profileData.joiningDate || "",
+          bankAccount: profileData.bankAccount || {},
+        },
+        salary,
+      });
+    } catch (error) {
+      console.error("GET /api/staff/salary error:", error);
+      return res.status(500).json({
+        success: false,
+        message: "বেতন ও কর্তনের তথ্য লোড করতে সমস্যা হয়েছে।",
         error: error.message,
       });
     }

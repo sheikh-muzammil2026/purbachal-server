@@ -20,6 +20,11 @@ const {
   isLeaveRecord,
   formatDhakaTimeCompact,
 } = require("../utils/teacherAttendanceService");
+const {
+  resolveBaseSalary,
+  computeAttendanceSalaryBreakdown,
+  evaluateStaffMonthAttendance,
+} = require("../utils/salaryDeductionHelper");
 
 function financeRoutes(collections, authHelpers = {}, database = null) {
   const router = express.Router();
@@ -53,77 +58,42 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
     financeDueVouchersCollection: injectedDueVouchersCollection,
     studentsCollection,
     teachersCollection,
+    staffCollection: injectedStaffCollection,
+    staffAttendanceCollection: injectedStaffAttendanceCollection,
     usersCollection,
     teacherAttendanceCollection,
     teacherLeavesCollection,
     offDaysCollection,
   } = collections;
 
+  const staffCollection =
+    injectedStaffCollection ||
+    (database ? database.collection("staff") : null);
+  const staffAttendanceCollection =
+    injectedStaffAttendanceCollection ||
+    (database ? database.collection("staffattendance") : null);
+
   const financeDueVouchersCollection =
     injectedDueVouchersCollection ||
     (database ? database.collection("finance_due_vouchers") : null);
 
-  // প্রাথমিক ফান্ড ও প্রারম্ভিক ব্যালেন্স কনফিগারেশন (কার্যকরী তারিখ: ২০২৬-১০-০১)
+  // প্রাথমিক ফান্ড ও প্রারম্ভিক ব্যালেন্স কনফিগারেশন (institutionConfig.finance থেকে লোড)
   const orgNameEn = institutionConfig.name.en;
-  const INITIAL_FUNDS = [
-    {
-      fundKey: "general_fund",
-      name: orgNameEn,
-      nameBn: "জেনারেল ব্যাংক হিসাব-১৫",
-      accountNumber: "19071310000015",
-      openingBalance: 25069.02,
-      openingDate: "2026-10-01",
-      openingMonth: "2026-10",
-      isActive: true,
-      isDefault: true,
-    },
-    {
-      fundKey: "future_fund",
-      name: `${orgNameEn}(Future Fund)`,
-      nameBn: "ফিউচার ফান্ড ব্যাংক হিসাব-৬৭৩",
-      accountNumber: "19071213000673",
-      openingBalance: 38220.52,
-      openingDate: "2026-10-01",
-      openingMonth: "2026-10",
-      isActive: true,
-      isDefault: false,
-    },
-    {
-      fundKey: "donation_fund",
-      name: `${orgNameEn}(Donation Fund)`,
-      nameBn: "ডোনেশন ফান্ড ব্যাংক হিসাব-৬৭৪",
-      accountNumber: "19071210000674",
-      openingBalance: 202892.51,
-      openingDate: "2026-10-01",
-      openingMonth: "2026-10",
-      isActive: true,
-      isDefault: false,
-    },
-    {
-      fundKey: "zakath_fund",
-      name: `${orgNameEn}(Zakath Fund)`,
-      nameBn: "যাকাত ফান্ড ব্যাংক হিসাব-৬৭৫",
-      accountNumber: "19071210000675",
-      openingBalance: 9371.1,
-      openingDate: "2026-10-01",
-      openingMonth: "2026-10",
-      isActive: true,
-      isDefault: false,
-    },
-    {
-      fundKey: "yeatim_fund",
-      name: `${orgNameEn}(Yeatim Fund)`,
-      nameBn: "এয়াতিম ফান্ড ব্যাংক হিসাব-৮০৪",
-      accountNumber: "19071210000804",
-      openingBalance: 169479.47,
-      openingDate: "2026-10-01",
-      openingMonth: "2026-10",
-      isActive: true,
-      isDefault: false,
-    },
-  ];
-
-  const DEFAULT_ACCOUNT_NUMBER = "19071310000015";
+  const FINANCE_OPENING_DATE = institutionConfig.finance.openingDate;
+  const FINANCE_OPENING_MONTH = institutionConfig.finance.openingMonth;
+  const DEFAULT_ACCOUNT_NUMBER = institutionConfig.finance.defaultAccountNumber;
+  const INITIAL_FUNDS = (institutionConfig.finance.funds || []).map((f) => ({
+    fundKey: f.fundKey,
+    name: f.nameSuffix ? `${orgNameEn}${f.nameSuffix}` : orgNameEn,
+    nameBn: f.nameBn,
+    accountNumber: f.accountNumber,
+    openingBalance: f.openingBalance,
+    openingDate: FINANCE_OPENING_DATE,
+    openingMonth: FINANCE_OPENING_MONTH,
+    isActive: f.isActive !== false,
+    isDefault: Boolean(f.isDefault),
+    headKeywords: Array.isArray(f.headKeywords) ? f.headKeywords : [],
+  }));
 
   // ২ দশমিক স্থান পর্যন্ত নির্ভুলভাবে রাউন্ডিং হেল্পার (IEEE-754 ফ্লোটিং পয়েন্ট ত্রুটি রোধে)
   const round2 = (val) =>
@@ -655,67 +625,18 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
     if (Array.isArray(items)) {
       for (const item of items) {
         const head = String(item?.head || "");
-        if (
-          head.includes("৮০৪") ||
-          head.includes("804") ||
-          head.includes("এয়াতিম") ||
-          head.includes("ইয়াতিম") ||
-          head.includes("অরফান")
-        ) {
-          const f = INITIAL_FUNDS.find(
-            (x) => x.accountNumber === "19071210000804",
-          );
+        const matchedFund = INITIAL_FUNDS.find(
+          (f) =>
+            !f.isDefault &&
+            Array.isArray(f.headKeywords) &&
+            f.headKeywords.some((kw) => head.includes(kw)),
+        );
+        if (matchedFund) {
           return {
-            accountNumber: f.accountNumber,
-            fundKey: f.fundKey,
-            fundName: f.name,
-            fundNameBn: f.nameBn,
-          };
-        }
-        if (
-          head.includes("৬৭৫") ||
-          head.includes("675") ||
-          head.includes("যাকাত")
-        ) {
-          const f = INITIAL_FUNDS.find(
-            (x) => x.accountNumber === "19071210000675",
-          );
-          return {
-            accountNumber: f.accountNumber,
-            fundKey: f.fundKey,
-            fundName: f.name,
-            fundNameBn: f.nameBn,
-          };
-        }
-        if (
-          head.includes("৬৭৪") ||
-          head.includes("674") ||
-          head.includes("ডোনেশন") ||
-          head.includes("সাদাকাহ")
-        ) {
-          const f = INITIAL_FUNDS.find(
-            (x) => x.accountNumber === "19071210000674",
-          );
-          return {
-            accountNumber: f.accountNumber,
-            fundKey: f.fundKey,
-            fundName: f.name,
-            fundNameBn: f.nameBn,
-          };
-        }
-        if (
-          head.includes("৬৭৩") ||
-          head.includes("673") ||
-          head.includes("ফিউচার")
-        ) {
-          const f = INITIAL_FUNDS.find(
-            (x) => x.accountNumber === "19071213000673",
-          );
-          return {
-            accountNumber: f.accountNumber,
-            fundKey: f.fundKey,
-            fundName: f.name,
-            fundNameBn: f.nameBn,
+            accountNumber: matchedFund.accountNumber,
+            fundKey: matchedFund.fundKey,
+            fundName: matchedFund.name,
+            fundNameBn: matchedFund.nameBn,
           };
         }
       }
@@ -1472,7 +1393,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
               {
                 $match: {
                   status: { $ne: "pending" },
-                  month: { $gte: "2026-10" },
+                  month: { $gte: FINANCE_OPENING_MONTH },
                 },
               },
               {
@@ -1488,7 +1409,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
               {
                 $match: buildDirectExpenseFilter({
                   status: { $ne: "pending" },
-                  month: { $gte: "2026-10" },
+                  month: { $gte: FINANCE_OPENING_MONTH },
                 }),
               },
               {
@@ -1499,7 +1420,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
               },
             ])
             .toArray(),
-          getAdvanceCashOutflowByFund({ $gte: "2026-10" }),
+          getAdvanceCashOutflowByFund({ $gte: FINANCE_OPENING_MONTH }),
         ]);
 
       const incomeMap = {};
@@ -1704,7 +1625,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
 
       for (const fund of targetFunds) {
         const accNo = fund.accountNumber;
-        const anchorMonth = fund.openingMonth || "2026-10";
+        const anchorMonth = fund.openingMonth || FINANCE_OPENING_MONTH;
         const initialSeed = round2(fund.openingBalance);
 
         let fundOpening = 0;
@@ -1880,7 +1801,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
           name: fund.name,
           nameBn: fund.nameBn,
           initialOpeningBalance: initialSeed,
-          openingDate: fund.openingDate || "2026-10-01",
+          openingDate: fund.openingDate || FINANCE_OPENING_DATE,
           openingMonth: anchorMonth,
           openingBalance: fundOpening,
           totalIncome: fIncome,
@@ -2027,7 +1948,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
       ]);
       const activeMonths = Array.from(
         new Set([
-          "2026-10",
+          FINANCE_OPENING_MONTH,
           ...activeIncomeMonths,
           ...activeExpenseMonths,
           ...activeAdvanceIssueMonths,
@@ -3424,7 +3345,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
       // Compute rolling opening balance across target funds (direct expenses + net advance cash flow)
       let openingBalance = 0;
       for (const fund of targetFunds) {
-        const anchorMonth = fund.openingMonth || "2026-10";
+        const anchorMonth = fund.openingMonth || FINANCE_OPENING_MONTH;
         const seed = round2(fund.openingBalance);
         if (targetMonth >= anchorMonth) {
           let priorNet = 0;
@@ -3961,6 +3882,17 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
         const typeFilter = String(req.query.type || "all")
           .trim()
           .toLowerCase();
+        const roleTypeFilter = String(req.query.roleType || "teachers")
+          .trim()
+          .toLowerCase();
+        const includeTeachers =
+          roleTypeFilter === "teachers" ||
+          roleTypeFilter === "teacher" ||
+          roleTypeFilter === "all";
+        const includeStaff =
+          roleTypeFilter === "staff" ||
+          roleTypeFilter === "staffs" ||
+          roleTypeFilter === "all";
         const searchQ = String(req.query.search || "").trim().toLowerCase();
 
         const normalizeTeacherDesignation = (raw = "") => {
@@ -3971,7 +3903,8 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
           if (
             lower === "teacher" ||
             lower === "admin" ||
-            lower === "superadmin"
+            lower === "superadmin" ||
+            lower === "super_admin"
           ) {
             return "অনাবাসিক শিক্ষক";
           }
@@ -4041,6 +3974,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
           const emailLower = String(t.email || "").trim().toLowerCase();
           if (emailLower) seenEmails.add(emailLower);
           const normDesig = normalizeTeacherDesignation(t.designation);
+          const salInfo = resolveBaseSalary(t);
           unifiedTeachers.push({
             mongoId: t._id ? t._id.toString() : `teacher-${idx + 1}`,
             teacherId: formatTeacherId(idx, t),
@@ -4048,6 +3982,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
             teacherEmail: t.email || "",
             designation: normDesig,
             category: getTeacherCategory(normDesig),
+            baseSalary: salInfo.baseSalary,
           });
         });
 
@@ -4059,6 +3994,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
             const normDesig = normalizeTeacherDesignation(
               u.designation || u.role,
             );
+            const salInfo = resolveBaseSalary(u);
             unifiedTeachers.push({
               mongoId: u._id ? u._id.toString() : `teacher-u-${idx + 1}`,
               teacherId: formatTeacherId(idx, u),
@@ -4070,6 +4006,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
               teacherEmail: u.email || "",
               designation: normDesig,
               category: getTeacherCategory(normDesig),
+              baseSalary: salInfo.baseSalary,
             });
           }
         });
@@ -4117,7 +4054,8 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
 
         const results = [];
 
-        for (const teacher of unifiedTeachers) {
+        if (includeTeachers) {
+          for (const teacher of unifiedTeachers) {
           const category = teacher.category || "regular"; // "residential" | "hifz" | "regular"
           const categoryKey =
             category === "residential"
@@ -4330,11 +4268,24 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
             }
           }
 
-          const lateDeductionDays = Math.floor(lateDays / 3);
-          const totalDeductionDays = unapprovedAbsentDays + lateDeductionDays;
+          const presentDays = Math.max(
+            0,
+            totalOfficeDays - approvedLeaveDays - unapprovedAbsentDays,
+          );
+          const salaryCalc = computeAttendanceSalaryBreakdown({
+            baseSalary: teacher.baseSalary || 0,
+            daysInMonth,
+            totalWorkingDays: totalOfficeDays,
+            presentDays,
+            approvedLeaveDays,
+            absentDays: unapprovedAbsentDays,
+            lateDays,
+            onTimeDays: Math.max(0, presentDays - lateDays),
+          });
 
           results.push({
             mongoId: teacher.mongoId,
+            roleType: "teacher",
             teacherId: teacher.teacherId,
             teacherName: teacher.teacherName,
             teacherEmail: teacher.teacherEmail,
@@ -4342,17 +4293,160 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
             category: categoryKey,
             categoryLabelBn,
             totalOfficeDays,
+            totalWorkingDays: totalOfficeDays,
+            presentDays,
             approvedLeaveDays,
+            absentDays: unapprovedAbsentDays,
             unapprovedAbsentDays,
             shiftAbsenceDays,
             lateDays,
-            lateDeductionDays,
-            totalDeductionDays,
+            lateConvertedAbsents: salaryCalc.lateConvertedAbsents,
+            lateDeductionDays: salaryCalc.lateDeductionDays,
+            effectiveAbsentDays: salaryCalc.effectiveAbsentDays,
+            totalDeductionDays: salaryCalc.totalDeductionDays,
+            baseSalary: salaryCalc.baseSalary,
+            dailyRate: salaryCalc.dailyRate,
+            totalDeductionAmount: salaryCalc.totalDeductionAmount,
+            netPayableSalary: salaryCalc.netPayableSalary,
             auditLog,
           });
+          }
         }
 
-        // Sort highest deduction days first, then by teacher name
+        // Staff Salary & Attendance Deduction Evaluation (using identical shared helper)
+        if (includeStaff && staffCollection) {
+          const [staffProfiles, staffUsers, staffLogs] = await Promise.all([
+            staffCollection
+              .find({})
+              .sort({ order: 1, priority: 1, createdAt: 1 })
+              .toArray()
+              .catch(() => []),
+            usersCollection
+              ? usersCollection
+                  .find({ role: { $regex: /^staff$/i } })
+                  .toArray()
+                  .catch(() => [])
+              : Promise.resolve([]),
+            staffAttendanceCollection
+              ? staffAttendanceCollection
+                  .find({ date: { $regex: `^${monthStr}-` } })
+                  .toArray()
+                  .catch(() => [])
+              : Promise.resolve([]),
+          ]);
+
+          const unifiedStaff = [];
+          const seenStaffEmails = new Set();
+
+          staffProfiles.forEach((s, idx) => {
+            const emailLower = String(s.email || "").trim().toLowerCase();
+            if (emailLower) seenStaffEmails.add(emailLower);
+            unifiedStaff.push({
+              mongoId: s._id ? s._id.toString() : `staff-${idx + 1}`,
+              staffId:
+                String(s.staffId || "").trim() ||
+                `${institutionConfig.name.short}-S-${String(idx + 1).padStart(3, "0")}`,
+              fullName: s.fullName || s.name || "নাম পাওয়া যায়নি",
+              email: s.email || "",
+              designation: s.designation || "স্টাফ",
+              department: s.department || "সাধারণ প্রশাসন",
+              joiningDate: s.joiningDate || "",
+              rawDoc: s,
+            });
+          });
+
+          staffUsers.forEach((u, idx) => {
+            const emailLower = String(u.email || "").trim().toLowerCase();
+            if (emailLower && !seenStaffEmails.has(emailLower)) {
+              seenStaffEmails.add(emailLower);
+              unifiedStaff.push({
+                mongoId: u._id ? u._id.toString() : `staff-u-${idx + 1}`,
+                staffId: `ST-${emailLower.split("@")[0].toUpperCase()}`,
+                fullName: u.name || emailLower.split("@")[0] || "নাম পাওয়া যায়নি",
+                email: u.email || "",
+                designation: u.designation || "স্টাফ",
+                department: "সাধারণ প্রশাসন",
+                joiningDate: "",
+                rawDoc: u,
+              });
+            }
+          });
+
+          const staffLogsByKey = new Map();
+          for (const l of staffLogs) {
+            const em = String(l.staffEmail || "").trim().toLowerCase();
+            const sid = String(l.staffId || "").trim();
+            if (em) {
+              if (!staffLogsByKey.has(`email:${em}`)) {
+                staffLogsByKey.set(`email:${em}`, []);
+              }
+              staffLogsByKey.get(`email:${em}`).push(l);
+            }
+            if (sid) {
+              if (!staffLogsByKey.has(`sid:${sid}`)) {
+                staffLogsByKey.set(`sid:${sid}`, []);
+              }
+              staffLogsByKey.get(`sid:${sid}`).push(l);
+            }
+          }
+
+          for (const st of unifiedStaff) {
+            if (searchQ) {
+              const hay = `${st.fullName} ${st.staffId} ${st.designation} ${st.department} ${st.email}`.toLowerCase();
+              if (!hay.includes(searchQ)) continue;
+            }
+
+            const emailLower = String(st.email || "").trim().toLowerCase();
+            const matchedLogs =
+              (emailLower ? staffLogsByKey.get(`email:${emailLower}`) : null) ||
+              (st.staffId ? staffLogsByKey.get(`sid:${st.staffId}`) : null) ||
+              [];
+
+            const evaluated = evaluateStaffMonthAttendance({
+              logs: matchedLogs,
+              yearNum,
+              monthNum: safeMonth,
+              todayStr,
+              offDaysMap,
+              joiningDate: st.joiningDate,
+              profileDoc: st.rawDoc,
+            });
+
+            results.push({
+              mongoId: st.mongoId,
+              roleType: "staff",
+              teacherId: st.staffId,
+              staffId: st.staffId,
+              teacherName: st.fullName,
+              staffName: st.fullName,
+              teacherEmail: st.email,
+              staffEmail: st.email,
+              designation: st.designation,
+              department: st.department,
+              category: "staff",
+              categoryLabelBn: "স্টাফ",
+              totalOfficeDays: evaluated.totalWorkingDays,
+              totalWorkingDays: evaluated.totalWorkingDays,
+              presentDays: evaluated.presentDays,
+              approvedLeaveDays: evaluated.approvedLeaveDays,
+              absentDays: evaluated.absentDays,
+              unapprovedAbsentDays: evaluated.absentDays,
+              shiftAbsenceDays: 0,
+              lateDays: evaluated.lateDays,
+              lateConvertedAbsents: evaluated.lateConvertedAbsents,
+              lateDeductionDays: evaluated.lateDeductionDays,
+              effectiveAbsentDays: evaluated.effectiveAbsentDays,
+              totalDeductionDays: evaluated.totalDeductionDays,
+              baseSalary: evaluated.baseSalary,
+              dailyRate: evaluated.dailyRate,
+              totalDeductionAmount: evaluated.totalDeductionAmount,
+              netPayableSalary: evaluated.netPayableSalary,
+              auditLog: evaluated.auditLog,
+            });
+          }
+        }
+
+        // Sort highest deduction days first, then by name
         results.sort((a, b) => {
           if (b.totalDeductionDays !== a.totalDeductionDays) {
             return b.totalDeductionDays - a.totalDeductionDays;
@@ -4363,6 +4457,7 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
         });
 
         const totals = {
+          totalRecords: results.length,
           totalTeachers: results.length,
           teachersWithDeduction: results.filter((r) => r.totalDeductionDays > 0)
             .length,
@@ -4379,10 +4474,23 @@ function financeRoutes(collections, authHelpers = {}, database = null) {
             (s, r) => s + r.totalDeductionDays,
             0,
           ),
+          totalBaseSalary: results.reduce(
+            (s, r) => s + (r.baseSalary || 0),
+            0,
+          ),
+          totalDeductionAmount: results.reduce(
+            (s, r) => s + (r.totalDeductionAmount || 0),
+            0,
+          ),
+          totalNetPayableSalary: results.reduce(
+            (s, r) => s + (r.netPayableSalary || 0),
+            0,
+          ),
         };
 
         res.status(200).json({
           success: true,
+          roleType: roleTypeFilter,
           month: String(safeMonth).padStart(2, "0"),
           year: String(yearNum),
           monthKey: monthStr,

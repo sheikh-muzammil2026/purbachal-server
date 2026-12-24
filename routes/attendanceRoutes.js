@@ -1,4 +1,5 @@
 const express = require("express");
+const institutionConfig = require("../config/institutionConfig");
 
 function attendanceRoutes(collections, helpers) {
   const router = express.Router();
@@ -27,7 +28,10 @@ function attendanceRoutes(collections, helpers) {
         });
       }
 
-      const cleanSessionYear = sanitizeYear(sessionYear, "২০২৬");
+      const cleanSessionYear = sanitizeYear(
+        sessionYear,
+        institutionConfig.academics.currentSessionBn,
+      );
 
       // পরিসংখ্যান গণনা
       let presentCount = 0;
@@ -125,7 +129,10 @@ function attendanceRoutes(collections, helpers) {
         });
       }
 
-      const cleanSessionYear = sanitizeYear(sessionYear, "২০২৬");
+      const cleanSessionYear = sanitizeYear(
+        sessionYear,
+        institutionConfig.academics.currentSessionBn,
+      );
 
       const attendance = await studentAttendanceCollection.findOne({
         date,

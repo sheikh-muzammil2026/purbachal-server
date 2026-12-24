@@ -1,5 +1,6 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
+const institutionConfig = require("../config/institutionConfig");
 
 const EN_TO_BN = {
   0: "০",
@@ -291,7 +292,9 @@ function parentFeedbackRoutes(collections, authHelpers, database) {
       }
 
       const doc = {
-        academicYear: String(body.academicYear || "2026").trim(),
+        academicYear: String(
+          body.academicYear || institutionConfig.academics.currentSessionEn,
+        ).trim(),
         studentId: String(body.studentId || "").trim(),
         studentRoll: String(body.studentRoll || "").trim(),
         studentName,

@@ -5,6 +5,7 @@ const {
   cleanString,
   stripDangerousFields,
 } = require("../utils/validationHelpers");
+const { ensureStudentPortalAccount } = require("../utils/studentAccountHelper");
 
 function admissionRoutes(collections, helpers) {
   const router = express.Router();
@@ -152,6 +153,8 @@ function admissionRoutes(collections, helpers) {
       if (result.modifiedCount === 1 || result.matchedCount === 1) {
         const updatedStudent = await admissionCollection.findOne(filter);
 
+        let portalAccountInfo = null;
+
         if (status === "Approved") {
           // Copy/update in studentsCollection
           const studentFilter = { studentId: updatedStudent.studentId };
@@ -166,6 +169,31 @@ function admissionRoutes(collections, helpers) {
             { $set: studentDoc },
             { upsert: true },
           );
+
+          // Automatically provision linked Student Portal account with default password = Student ID
+          try {
+            const savedStudent = await studentsCollection.findOne(studentFilter);
+            const provisioned = await ensureStudentPortalAccount({
+              student: savedStudent || updatedStudent,
+              collections,
+              helpers,
+              role: "student",
+              forceResetPasswordToDefault: false,
+            });
+            if (provisioned?.user) {
+              portalAccountInfo = {
+                studentId: provisioned.defaultPassword,
+                email: provisioned.user.email,
+                role: provisioned.user.role,
+                defaultPasswordIsStudentId: provisioned.passwordSetToDefault,
+              };
+            }
+          } catch (provisionErr) {
+            console.error(
+              "Auto student portal account creation warning:",
+              provisionErr?.message || provisionErr,
+            );
+          }
         } else {
           // If updated to a non-Approved status, remove from studentsCollection
           if (updatedStudent.studentId) {
@@ -177,8 +205,12 @@ function admissionRoutes(collections, helpers) {
 
         res.json({
           success: true,
-          message: `আবেদনটি সফলভাবে ${status === "Approved" ? "অনুমোদন" : "আপডেট"} করা হয়েছে।`,
+          message:
+            status === "Approved"
+              ? `আবেদনটি সফলভাবে অনুমোদন করা হয়েছে। শিক্ষার্থী আইডি: ${updatedStudent.studentId} (ডিফল্ট লগইন আইডি ও পাসওয়ার্ড: ${updatedStudent.studentId})`
+              : `আবেদনটি সফলভাবে আপডেট করা হয়েছে।`,
           studentId: updatedStudent.studentId,
+          portalAccount: portalAccountInfo,
         });
       } else {
         res
@@ -305,7 +337,10 @@ function admissionRoutes(collections, helpers) {
       const { _id, createdAt, updatedAt, ...updateData } = req.body;
 
       if (updateData.sessionYear) {
-        updateData.sessionYear = sanitizeYear(updateData.sessionYear, "২০২৬");
+        updateData.sessionYear = sanitizeYear(
+          updateData.sessionYear,
+          institutionConfig.academics.currentSessionBn,
+        );
       }
 
       const result = await admissionCollection.updateOne(

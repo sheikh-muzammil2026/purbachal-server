@@ -43,7 +43,12 @@ function administrationRoutes(app, db) {
       }
 
       if (role && role !== "all") {
-        query.role = { $regex: new RegExp(`^${role.trim()}$`, "i") };
+        const cleanFilterRole = role.trim().toLowerCase();
+        if (cleanFilterRole === "superadmin" || cleanFilterRole === "super_admin") {
+          query.role = { $regex: /^(superadmin|super_admin)$/i };
+        } else {
+          query.role = { $regex: new RegExp(`^${role.trim()}$`, "i") };
+        }
       }
 
       if (status && status !== "all") {
@@ -75,6 +80,12 @@ function administrationRoutes(app, db) {
         isBanned: Boolean(u.isBanned || u.status === "banned"),
         status: u.isBanned || u.status === "banned" ? "banned" : "active",
         permissions: Array.isArray(u.permissions) ? u.permissions : [],
+        studentId: u.studentId || "",
+        linkedStudentIds: Array.isArray(u.linkedStudentIds)
+          ? u.linkedStudentIds
+          : u.studentId
+            ? [u.studentId]
+            : [],
         image: u.image || "",
         createdAt: u.createdAt || null,
         updatedAt: u.updatedAt || null,
@@ -218,6 +229,72 @@ function administrationRoutes(app, db) {
     } catch (error) {
       console.error("Delete user error:", error);
       res.status(500).json({ success: false, message: "Failed to delete user", error: error.message });
+    }
+  });
+
+  // 6. PATCH /api/admin/users/:id/student-link - Link studentId(s) to a Student/Parent user
+  app.patch("/api/admin/users/:id/student-link", async (req, res) => {
+    try {
+      const { id } = req.params;
+      const { studentId = "", linkedStudentIds } = req.body || {};
+
+      const bnToEn = (v = "") =>
+        String(v).replace(/[০-৯]/g, (d) => String("০১২৩৪৫৬৭৮৯".indexOf(d)));
+
+      const cleanPrimary = bnToEn(String(studentId || "").trim());
+      let cleanList = Array.isArray(linkedStudentIds)
+        ? linkedStudentIds.map((s) => bnToEn(String(s || "").trim())).filter(Boolean)
+        : cleanPrimary
+          ? cleanPrimary.split(",").map((s) => s.trim()).filter(Boolean)
+          : [];
+
+      const primaryId = cleanList[0] || "";
+      cleanList = [...new Set(cleanList)];
+
+      const { col, user, filter } = await resolveUserAndCol(db, id);
+      if (!user) {
+        return res.status(404).json({ success: false, message: "User not found" });
+      }
+
+      let studentMongoId = "";
+      if (primaryId) {
+        const studentDoc = await db.collection("students").findOne({
+          $or: [{ studentId: primaryId }, { studentId: Number(primaryId) || -1 }],
+          status: { $ne: "Deleted" },
+        });
+        if (!studentDoc) {
+          return res.status(404).json({
+            success: false,
+            message: `শিক্ষার্থী আইডি (${primaryId}) ডাটাবেসে পাওয়া যায়নি।`,
+          });
+        }
+        studentMongoId = String(studentDoc._id);
+      }
+
+      await col.updateOne(filter, {
+        $set: {
+          studentId: primaryId,
+          studentMongoId,
+          linkedStudentIds: cleanList,
+          updatedAt: new Date(),
+        },
+      });
+
+      res.json({
+        success: true,
+        message: primaryId
+          ? `শিক্ষার্থী আইডি (${cleanList.join(", ")}) সফলভাবে যুক্ত করা হয়েছে।`
+          : "শিক্ষার্থী আইডি লিংক সরিয়ে ফেলা হয়েছে।",
+        studentId: primaryId,
+        linkedStudentIds: cleanList,
+      });
+    } catch (error) {
+      console.error("Update user student-link error:", error);
+      res.status(500).json({
+        success: false,
+        message: "শিক্ষার্থী আইডি লিংক আপডেট করতে ব্যর্থ হয়েছে।",
+        error: error.message,
+      });
     }
   });
 }

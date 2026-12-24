@@ -1,5 +1,5 @@
 /**
- * Centralized canonical syllabus and subject ordering utility for aim-server.
+ * Centralized canonical syllabus and subject ordering utility for the backend server.
  * Exact subject sequence matches Result Input (`input/ClientPage.jsx`) and
  * frontend `src/lib/subjectConfig.js`.
  */

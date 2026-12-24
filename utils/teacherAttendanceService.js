@@ -277,7 +277,7 @@ function formatDhakaTimeCompact(isoString) {
   if (!isoString) return "";
   try {
     return new Intl.DateTimeFormat("en-US", {
-      timeZone: "Asia/Dhaka",
+      timeZone: institutionConfig.campus.timezone,
       hour: "2-digit",
       minute: "2-digit",
       hour12: true,
