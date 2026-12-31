@@ -122,9 +122,9 @@ const institutionConfig = {
   },
 
   campus: {
-    latitude: 23.860061,
-    longitude: 90.546755,
-    radiusMeters: 15,
+    latitude: 23.8599413,
+    longitude: 90.5468155,
+    radiusMeters: 200,
     maxAllowedAccuracyMeters: 500,
     accuracyToleranceMeters: 50,
     nameBn: "আস সালাম আইডিয়াল মাদরাসা (AIM) পূর্বাচল ক্যাম্পাস",
